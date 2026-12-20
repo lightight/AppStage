@@ -52,6 +52,8 @@ final class StageEngine: ObservableObject {
     private var graceTimers: [String: DispatchSourceTimer] = [:]
     private let workQueue = DispatchQueue(label: "com.appstage.app.work", qos: .userInitiated, attributes: .concurrent)
     private let scanQueue = DispatchQueue(label: "com.appstage.app.scan", qos: .utility)
+    private let sizeScanQueue = DispatchQueue(label: "com.appstage.app.sizescan", qos: .background, attributes: .concurrent)
+    private var sizeScanGeneration: Int = 0
     private let stateLock = NSLock()
     private var reconcileTimer: Timer?
     private var serverSocketFD: Int32 = -1
@@ -136,14 +138,56 @@ final class StageEngine: ObservableObject {
     }
 
     var totalFoldersFreedBytes: Int64 {
-        let presetBytes = presetFolders.reduce(Int64(0)) { sum, p in
-            if case .onExternalDrive = p.location { return sum + p.sizeBytes }
-            return sum
+        var countedExternalPaths: [String] = []
+        var total: Int64 = 0
+
+        func normalize(_ p: String) -> String {
+            var s = (p as NSString).standardizingPath
+            while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+            return s
         }
-        let customBytes = managedFolders
+
+        func isAlreadyCounted(_ extPath: String) -> Bool {
+            let norm = normalize(extPath)
+            for existing in countedExternalPaths {
+                if norm == existing || norm.hasPrefix(existing + "/") {
+                    return true
+                }
+            }
+            return false
+        }
+
+        for p in presetFolders {
+            if case .onExternalDrive(_, _, let extPath) = p.location {
+                let norm = normalize(extPath)
+                if !isAlreadyCounted(norm) {
+                    countedExternalPaths.append(norm)
+                    total += max(0, p.sizeBytes)
+                }
+            }
+        }
+
+        let boostedPaths = Set(stagedFiles.flatMap { rec -> [String] in
+            var out = [normalize(rec.coldPath)]
+            if let sym = rec.symlinkPath { out.append(normalize(sym)) }
+            return out
+        })
+
+        // Sort shorter paths first so parent dirs register before any nested paths
+        let customSorted = managedFolders
             .filter { $0.presetKind == nil }
-            .reduce(Int64(0)) { $0 + $1.estimatedBytes }
-        return presetBytes + customBytes
+            .sorted { $0.externalPath.count < $1.externalPath.count }
+
+        for folder in customSorted {
+            let normExt = normalize(folder.externalPath)
+            let normLoc = normalize(folder.localPath)
+            if boostedPaths.contains(normExt) || boostedPaths.contains(normLoc) { continue }
+            if isAlreadyCounted(normExt) { continue }
+            countedExternalPaths.append(normExt)
+            total += max(0, folder.estimatedBytes)
+        }
+
+        return total
     }
 
     var totalSpaceFreedBytes: Int64 {
@@ -442,15 +486,17 @@ final class StageEngine: ObservableObject {
         }
     }
 
-    func refreshFoldersAsync() {
+    func refreshFoldersAsync(forceSizeRefresh: Bool = false) {
         scanQueue.async { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
             let currentStaged = Array(self.persistedState.stagedFiles.values)
             let savedFolders = self.configuredFolders
+            self.sizeScanGeneration += 1
+            let generation = self.sizeScanGeneration
             self.stateLock.unlock()
 
-            // Phase 1 (<5ms): immediately publish folder cards & discovered folders so UI renders instantly
+            // Phase 1 (<30ms): immediately publish folder cards & discovered folders with cached disk sizes
             let appDataSyms = Set(self.apps.flatMap { $0.dataDirs.map(\.symlinkPath) })
             let fastPresets = DriveManager.inspectPresetFolders(stagedFiles: currentStaged, computeSizes: false)
             let discovered = DriveManager.discoverOffloadedFolders(existing: savedFolders, appDataPaths: appDataSyms)
@@ -461,10 +507,49 @@ final class StageEngine: ObservableObject {
                 self.managedFolders = discovered
             }
 
-            // Phase 2: fill in exact disk sizes asynchronously
+            // Phase 2a: fill in exact disk sizes for preset folders asynchronously
             let sizedPresets = DriveManager.inspectPresetFolders(stagedFiles: currentStaged, computeSizes: true)
             DispatchQueue.main.async {
                 self.presetFolders = sizedPresets
+            }
+
+            // Phase 2b: progressively measure any uncached or stale offloaded custom folders,
+            // running 1 serial worker per physical drive so drives scan in parallel without thrashing!
+            let toMeasure = discovered.filter { folder in
+                guard folder.presetKind == nil else { return false }
+                if forceSizeRefresh { return true }
+                return !DriveManager.isSizeFresh(for: folder.externalPath)
+            }
+            guard !toMeasure.isEmpty else { return }
+
+            let groupedByDrive = Dictionary(grouping: toMeasure, by: \.drivePath)
+            for (_, driveFolders) in groupedByDrive {
+                self.sizeScanQueue.async { [weak self] in
+                    guard let self else { return }
+                    var updatesSincePersist = 0
+                    for folder in driveFolders {
+                        self.stateLock.lock()
+                        let isCurrent = (self.sizeScanGeneration == generation)
+                        self.stateLock.unlock()
+                        if !isCurrent { return }
+
+                        let bytes = ArchiveTransfer.allocatedBytes(at: folder.externalPath)
+                        DriveManager.storeCachedSize(bytes, for: folder.externalPath, persist: false)
+                        updatesSincePersist += 1
+                        if updatesSincePersist >= 4 {
+                            DriveManager.persistSizeCache()
+                            updatesSincePersist = 0
+                        }
+
+                        let targetLocalPath = folder.localPath
+                        DispatchQueue.main.async {
+                            if let idx = self.managedFolders.firstIndex(where: { $0.localPath == targetLocalPath }) {
+                                self.managedFolders[idx].estimatedBytes = bytes
+                            }
+                        }
+                    }
+                    DriveManager.persistSizeCache()
+                }
             }
         }
     }

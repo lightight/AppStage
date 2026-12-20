@@ -157,11 +157,19 @@ enum DriveManager {
                     let drive = volumeRoot(for: resolved)
                     let dName = (drive as NSString).lastPathComponent
                     let exists = fm.fileExists(atPath: resolved)
+                    let size: Int64
+                    if !exists {
+                        size = 0
+                    } else if computeSizes {
+                        size = fastShallowOrCachedSize(at: resolved)
+                    } else {
+                        size = cachedSize(for: resolved) ?? 0
+                    }
                     return PresetFolderSnapshot(
                         kind: kind,
                         localPath: localPath,
                         location: .onExternalDrive(driveName: dName, drivePath: drive, externalPath: resolved),
-                        sizeBytes: (exists && computeSizes) ? fastShallowOrCachedSize(at: resolved) : 0,
+                        sizeBytes: size,
                         isICloudSynced: false,
                         exists: exists
                     )
@@ -181,34 +189,99 @@ enum DriveManager {
         }
     }
 
-    /// Fast non-stalling size lookup for external folders (caches results in memory to avoid thrashing HDDs).
-    private static let sizeCacheLock = NSLock()
-    private static var sizeCache: [String: (bytes: Int64, ts: Date)] = [:]
+    /// Persistent disk-backed size cache for external folders (avoids thrashing USB HDDs/SD cards across launches).
+    private struct DiskSizeCacheEntry: Codable {
+        var bytes: Int64
+        var updatedAt: Date
+    }
 
-    static func fastShallowOrCachedSize(at path: String, maxAge: TimeInterval = 300) -> Int64 {
+    private static let sizeCacheLock = NSLock()
+    private static var sizeCacheLoaded = false
+    private static var sizeCache: [String: DiskSizeCacheEntry] = [:]
+
+    private static var sizeCacheURL: URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return URL(fileURLWithPath: "\(home)/Library/Application Support/AppStage/folder_sizes.json")
+    }
+
+    private static func loadSizeCacheLocked() {
+        guard !sizeCacheLoaded else { return }
+        sizeCacheLoaded = true
+        if let data = try? Data(contentsOf: sizeCacheURL),
+           let decoded = try? JSONDecoder().decode([String: DiskSizeCacheEntry].self, from: data) {
+            sizeCache = decoded
+        }
+    }
+
+    static func cachedSize(for path: String) -> Int64? {
         sizeCacheLock.lock()
-        if let entry = sizeCache[path], Date().timeIntervalSince(entry.ts) < maxAge {
+        loadSizeCacheLocked()
+        let val = sizeCache[path]?.bytes
+        sizeCacheLock.unlock()
+        return val
+    }
+
+    static func isSizeFresh(for path: String, maxAge: TimeInterval = 1800) -> Bool {
+        sizeCacheLock.lock()
+        loadSizeCacheLocked()
+        defer { sizeCacheLock.unlock() }
+        guard let entry = sizeCache[path] else { return false }
+        return Date().timeIntervalSince(entry.updatedAt) < maxAge
+    }
+
+    static func storeCachedSize(_ bytes: Int64, for path: String, persist: Bool = false) {
+        sizeCacheLock.lock()
+        loadSizeCacheLocked()
+        sizeCache[path] = DiskSizeCacheEntry(bytes: bytes, updatedAt: Date())
+        let snapshot = persist ? sizeCache : nil
+        sizeCacheLock.unlock()
+        if let snapshot {
+            writeSizeCache(snapshot)
+        }
+    }
+
+    static func persistSizeCache() {
+        sizeCacheLock.lock()
+        loadSizeCacheLocked()
+        let snapshot = sizeCache
+        sizeCacheLock.unlock()
+        writeSizeCache(snapshot)
+    }
+
+    private static func writeSizeCache(_ snapshot: [String: DiskSizeCacheEntry]) {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        if let data = try? enc.encode(snapshot) {
+            try? FileManager.default.createDirectory(at: sizeCacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: sizeCacheURL, options: .atomic)
+        }
+    }
+
+    static func fastShallowOrCachedSize(at path: String, maxAge: TimeInterval = 1800) -> Int64 {
+        sizeCacheLock.lock()
+        loadSizeCacheLocked()
+        if let entry = sizeCache[path], Date().timeIntervalSince(entry.updatedAt) < maxAge {
             sizeCacheLock.unlock()
             return entry.bytes
         }
         sizeCacheLock.unlock()
 
-        // For paths on NVMe, compute immediately; for external paths, compute once and cache for 5 min
         let bytes = ArchiveTransfer.allocatedBytes(at: path)
-        sizeCacheLock.lock()
-        sizeCache[path] = (bytes, Date())
-        sizeCacheLock.unlock()
+        storeCachedSize(bytes, for: path, persist: true)
         return bytes
     }
 
     static func invalidateSizeCache(for path: String? = nil) {
         sizeCacheLock.lock()
+        loadSizeCacheLocked()
         if let path {
             sizeCache.removeValue(forKey: path)
         } else {
             sizeCache.removeAll()
         }
+        let snapshot = sizeCache
         sizeCacheLock.unlock()
+        writeSizeCache(snapshot)
     }
 
     // MARK: - Auto-Discover Existing Offloaded Folders Across ALL Connected Drives
@@ -219,62 +292,152 @@ enum DriveManager {
         var byLocalPath: [String: ManagedFolder] = [:]
 
         // Start with explicitly configured folders that still exist as symlinks to external volumes
-        for folder in existing {
+        for var folder in existing {
             if let dest = try? fm.destinationOfSymbolicLink(atPath: folder.localPath),
                isExternalPath(dest) || dest.contains("/Application Support/AppStage/Files/") {
+                if let cached = cachedSize(for: folder.externalPath), cached > 0 {
+                    folder.estimatedBytes = cached
+                }
                 byLocalPath[folder.localPath] = folder
             }
         }
 
-        // Scan common roots for existing symlinks pointing to ANY mounted /Volumes/<drive>/...
-        // (covers extra, extra2, and any additional SD cards / external SSDs!)
-        let scanRoots: [(dir: String, category: String)] = [
-            (home, "Home"),
-            ("\(home)/Movies", "Media"),
-            ("\(home)/Projects", "Projects"),
-            ("\(home)/Library/Application Support", "App Data"),
-            ("\(home)/Library/Developer/CoreSimulator", "Developer")
+        let presetByPath = Dictionary(uniqueKeysWithValues: PresetFolderKind.allCases.map { ($0.localPath, $0) })
+        let skipNames: Set<String> = [".", "..", ".Trash", ".git", "node_modules", ".venv", "venv", "__pycache__"]
+
+        func isDirectoryNotSymlink(_ path: String) -> Bool {
+            var st = stat()
+            guard lstat(path, &st) == 0 else { return false }
+            return (st.st_mode & S_IFMT) == S_IFDIR
+        }
+
+        func registerIfExternalSymlink(full: String, parentDir: String, name: String, category: String, displayNameOverride: String? = nil) {
+            if appDataPaths.contains(full) { return }
+            if byLocalPath[full] != nil { return }
+            guard let dest = try? fm.destinationOfSymbolicLink(atPath: full) else { return }
+            let resolved = dest.hasPrefix("/")
+                ? dest
+                : (parentDir as NSString).appendingPathComponent(dest)
+            guard isExternalPath(resolved) else { return }
+            let drivePath = volumeRoot(for: resolved)
+            guard fm.fileExists(atPath: drivePath), fm.fileExists(atPath: resolved) else { return }
+
+            let preset = presetByPath[full]
+            let resolvedCategory: String
+            if preset != nil {
+                resolvedCategory = "Mac Folder"
+            } else {
+                resolvedCategory = category
+            }
+            let displayName = preset?.title ?? displayNameOverride ?? name
+            let cachedBytes = cachedSize(for: resolved) ?? 0
+            let folder = ManagedFolder(
+                name: displayName,
+                localPath: full,
+                externalPath: resolved,
+                drivePath: drivePath,
+                presetKind: preset,
+                category: resolvedCategory,
+                estimatedBytes: cachedBytes,
+                addedAt: Date()
+            )
+            byLocalPath[full] = folder
+        }
+
+        // 1. Scan top-level Home directory (including dotfiles like ~/.bun, ~/.cargo, ~/.claude, ~/.codex)
+        var homeDotDirs: [String] = []
+        if let homeItems = try? fm.contentsOfDirectory(atPath: home) {
+            for name in homeItems.sorted() {
+                if skipNames.contains(name) { continue }
+                let full = "\(home)/\(name)"
+                if (try? fm.destinationOfSymbolicLink(atPath: full)) != nil {
+                    let cat: String
+                    if name.hasPrefix(".") || name == "go" {
+                        cat = "Dev & Caches"
+                    } else {
+                        cat = "Repos"
+                    }
+                    registerIfExternalSymlink(full: full, parentDir: home, name: name, category: cat)
+                } else if name.hasPrefix(".") && isDirectoryNotSymlink(full) {
+                    homeDotDirs.append(full)
+                }
+            }
+        }
+
+        // 2. Scan curated standard, project, media, app support, caches & developer roots (never descending into symlinks)
+        let directRoots: [(dir: String, category: String, scanOneLevelDeeper: Bool)] = [
+            ("\(home)/Desktop", "Desktop", false),
+            ("\(home)/Documents", "Documents", false),
+            ("\(home)/Downloads", "Downloads", false),
+            ("\(home)/Movies", "Media", false),
+            ("\(home)/Music", "Media", false),
+            ("\(home)/Pictures", "Media", false),
+            ("\(home)/Projects", "Projects", false),
+            ("\(home)/Library/Application Support", "App Data", true),
+            ("\(home)/Library/Caches", "Caches", false),
+            ("\(home)/Library/Developer/CoreSimulator", "Developer", false),
+            ("\(home)/Library/Developer/Xcode", "Developer", false)
         ]
 
-        let presetByPath = Dictionary(uniqueKeysWithValues: PresetFolderKind.allCases.map { ($0.localPath, $0) })
-
-        for (root, cat) in scanRoots {
+        for (root, cat, deeper) in directRoots {
+            guard isDirectoryNotSymlink(root) else { continue }
             guard let items = try? fm.contentsOfDirectory(atPath: root) else { continue }
             for name in items.sorted() {
-                // Skip dotfiles in home dir (dev caches) and skip app data dirs already managed by an app entry
-                if cat == "Home" && name.hasPrefix(".") { continue }
+                if skipNames.contains(name) { continue }
                 let full = "\(root)/\(name)"
-                if appDataPaths.contains(full) { continue }
-                if byLocalPath[full] != nil { continue }
-                guard let dest = try? fm.destinationOfSymbolicLink(atPath: full) else { continue }
-                let resolved = dest.hasPrefix("/")
-                    ? dest
-                    : (root as NSString).appendingPathComponent(dest)
-                guard isExternalPath(resolved) else { continue }
-                // Skip stale broken symlinks pointing to long-gone volumes that don't exist
-                let drivePath = volumeRoot(for: resolved)
-                guard fm.fileExists(atPath: drivePath) else { continue }
-                let preset = presetByPath[full]
-                let resolvedCategory: String
-                if preset != nil {
-                    resolvedCategory = "Mac Folder"
-                } else if cat == "Home" {
-                    resolvedCategory = (name == "go") ? "Developer" : "Repos"
-                } else {
-                    resolvedCategory = cat
+                if (try? fm.destinationOfSymbolicLink(atPath: full)) != nil {
+                    registerIfExternalSymlink(full: full, parentDir: root, name: name, category: cat)
+                } else if deeper && isDirectoryNotSymlink(full) {
+                    if let subItems = try? fm.contentsOfDirectory(atPath: full) {
+                        for sub in subItems.sorted() {
+                            if skipNames.contains(sub) { continue }
+                            let subFull = "\(full)/\(sub)"
+                            registerIfExternalSymlink(
+                                full: subFull,
+                                parentDir: full,
+                                name: sub,
+                                category: cat,
+                                displayNameOverride: "\(name)/\(sub)"
+                            )
+                        }
+                    }
                 }
-                let folder = ManagedFolder(
-                    name: preset?.title ?? name,
-                    localPath: full,
-                    externalPath: resolved,
-                    drivePath: drivePath,
-                    presetKind: preset,
-                    category: resolvedCategory,
-                    estimatedBytes: 0,
-                    addedAt: Date()
-                )
-                byLocalPath[full] = folder
             }
+        }
+
+        // 3. Scan up to 2 levels inside non-symlink dotdirs under ~ (catches ~/.cache/*, ~/.npm/_cacache, ~/.ollama/models, ~/.local/share/*, ~/.t3/*, ~/.grok/*, ~/.gemini/*)
+        let genericSubNames: Set<String> = ["cache", "_cacache", "models", "tools", "downloads", "sessions", "backups", "worktrees", "data", "share"]
+        func scanDotDir(_ dir: String, depth: Int, rootTag: String) {
+            guard depth <= 2, isDirectoryNotSymlink(dir) else { return }
+            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { return }
+            // Avoid scanning huge non-config directories if a dotdir happens to hold thousands of entries
+            if items.count > 250 { return }
+            for name in items.sorted() {
+                if skipNames.contains(name) { continue }
+                let full = "\(dir)/\(name)"
+                if (try? fm.destinationOfSymbolicLink(atPath: full)) != nil {
+                    let parentName = (dir as NSString).lastPathComponent
+                    let isCache = dir.contains("/.cache") || dir.contains("/.npm") || name.localizedCaseInsensitiveContains("cache")
+                    let cat = isCache ? "Caches" : "Dev & Tools"
+                    let display: String
+                    if genericSubNames.contains(name.lowercased()) {
+                        let cleanParent = parentName.hasPrefix(".") ? String(parentName.dropFirst()) : parentName
+                        display = "\(cleanParent)/\(name)"
+                    } else if rootTag == ".t3" && parentName == "scratch" {
+                        display = "t3/\(name)"
+                    } else {
+                        display = name
+                    }
+                    registerIfExternalSymlink(full: full, parentDir: dir, name: name, category: cat, displayNameOverride: display)
+                } else if depth < 2 && isDirectoryNotSymlink(full) {
+                    scanDotDir(full, depth: depth + 1, rootTag: rootTag)
+                }
+            }
+        }
+
+        for dotDir in homeDotDirs {
+            let tag = (dotDir as NSString).lastPathComponent
+            scanDotDir(dotDir, depth: 0, rootTag: tag)
         }
 
         return Array(byLocalPath.values).sorted { lhs, rhs in
@@ -283,6 +446,9 @@ enum DriveManager {
             }
             if lhs.driveName != rhs.driveName {
                 return lhs.driveName.localizedCaseInsensitiveCompare(rhs.driveName) == .orderedAscending
+            }
+            if lhs.estimatedBytes != rhs.estimatedBytes {
+                return lhs.estimatedBytes > rhs.estimatedBytes
             }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }

@@ -1468,6 +1468,12 @@ private struct CustomFolderRow: View {
 
             Spacer()
 
+            if folder.estimatedBytes > 0 {
+                Text(formatByteCount(folder.estimatedBytes))
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
             if boostedRecord != nil {
                 Button("Sync Back") { onUnboost() }
                     .buttonStyle(.bordered)
