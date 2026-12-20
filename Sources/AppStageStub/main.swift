@@ -1,24 +1,54 @@
 import AppKit
-import Foundation
 import Darwin
+import Foundation
 
 final class StubDelegate: NSObject, NSApplicationDelegate {
     private var collectedURLs: [String] = []
     private var dispatched = false
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Explicit Apple Event handler for URL schemes (http://, https://, discord://, spotify://, etc.)
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleGetURLEvent(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kInternetEventClass),
+            andEventID: AEEventID(kAEGetURL)
+        )
+    }
+
+    @objc private func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
+        if let urlStr = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue, !urlStr.isEmpty {
+            appendUnique(urlStr)
+            scheduleDispatch(delay: 0.06)
+        }
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
-        collectedURLs.append(contentsOf: urls.map { $0.path })
-        scheduleDispatch(delay: 0.05)
+        for url in urls {
+            // Preserve full URL string for web/custom schemes (https://, discord://, cursor://) AND file:// URLs!
+            appendUnique(url.absoluteString)
+        }
+        scheduleDispatch(delay: 0.06)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Also collect non-flag CLI args (skip -psn_... from LaunchServices)
         for arg in CommandLine.arguments.dropFirst() {
             if arg.hasPrefix("-psn_") || arg.hasPrefix("-") { continue }
-            collectedURLs.append(arg)
+            if arg.contains("://") {
+                appendUnique(arg)
+            } else {
+                appendUnique(URL(fileURLWithPath: arg).absoluteString)
+            }
         }
-        // Small grace window so Finder open-files events arrive before we forward
-        scheduleDispatch(delay: 0.12)
+        // Small grace window so LaunchServices open-URL / open-file Apple Events arrive before we forward
+        scheduleDispatch(delay: 0.14)
+    }
+
+    private func appendUnique(_ value: String) {
+        if !collectedURLs.contains(value) {
+            collectedURLs.append(value)
+        }
     }
 
     private func scheduleDispatch(delay: TimeInterval) {

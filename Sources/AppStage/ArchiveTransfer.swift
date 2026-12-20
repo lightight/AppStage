@@ -669,21 +669,19 @@ enum ArchiveTransfer {
             }
         }
 
-        let slug = displayName
-            .lowercased()
-            .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-
+        // Use the REAL CFBundleIdentifier + URL schemes + document types + versions so macOS LaunchServices
+        // routes links (http/https/discord/spotify/etc.), Spotlight, and "Open With" straight to /Applications/<App>.app
+        // instead of launching an unpacked copy on an external drive!
         var plist: [String: Any] = [
-            "CFBundleDevelopmentRegion": "en",
+            "CFBundleDevelopmentRegion": (realInfo["CFBundleDevelopmentRegion"] as? String) ?? "en",
             "CFBundleExecutable": "AppStageStub",
-            "CFBundleIdentifier": "com.appstage.stub.\(slug.isEmpty ? UUID().uuidString.prefix(6) : Substring(slug))",
+            "CFBundleIdentifier": bundleIdentifier,
             "CFBundleInfoDictionaryVersion": "6.0",
-            "CFBundleName": displayName,
-            "CFBundleDisplayName": displayName,
+            "CFBundleName": (realInfo["CFBundleName"] as? String) ?? displayName,
+            "CFBundleDisplayName": (realInfo["CFBundleDisplayName"] as? String) ?? displayName,
             "CFBundlePackageType": "APPL",
-            "CFBundleShortVersionString": "2.0",
-            "CFBundleVersion": "2",
+            "CFBundleShortVersionString": (realInfo["CFBundleShortVersionString"] as? String) ?? "1.0",
+            "CFBundleVersion": (realInfo["CFBundleVersion"] as? String) ?? "1",
             "LSMinimumSystemVersion": "14.0",
             "LSUIElement": true,
             "NSHighResolutionCapable": true,
@@ -691,6 +689,21 @@ enum ArchiveTransfer {
             "AppStageTargetApp": appFileName,
             "AppStageRealBundleIdentifier": bundleIdentifier
         ]
+
+        // Preserve URL schemes, document types, UTI declarations, and category so macOS default-app routing works
+        let preservedKeys = [
+            "CFBundleURLTypes",
+            "CFBundleDocumentTypes",
+            "UTExportedTypeDeclarations",
+            "UTImportedTypeDeclarations",
+            "LSApplicationCategoryType",
+            "NSPrincipalClass"
+        ]
+        for key in preservedKeys where key != "NSPrincipalClass" {
+            if let val = realInfo[key] {
+                plist[key] = val
+            }
+        }
         for (k, v) in iconKeys { plist[k] = v }
 
         let plistURL = URL(fileURLWithPath: "\(destinationStubPath)/Contents/Info.plist")
@@ -715,5 +728,128 @@ enum ArchiveTransfer {
             log("codesign failed for \(appFileName): \(error)")
             return false
         }
+    }
+
+    /// Registers an app bundle (stub or real) with macOS LaunchServices so URL schemes & bundle ID lookups resolve cleanly.
+    static func registerWithLaunchServices(_ appPath: String, unregister: Bool = false) {
+        let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        guard FileManager.default.isExecutableFile(atPath: lsregister) else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: lsregister)
+        proc.arguments = unregister ? ["-u", appPath] : ["-f", appPath]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+    }
+
+    /// Upgrades an existing stub bundle's Info.plist using the real Info.plist extracted from a cold `.aar` archive or `.app` bundle.
+    static func upgradeStubFromArchiveOrApp(
+        appFileName: String,
+        displayName: String,
+        bundleIdentifier: String,
+        coldAppPath: String,
+        masterStubPath: String,
+        activeAppPath: String,
+        log: (String) -> Void
+    ) -> Bool {
+        let fm = FileManager.default
+        let aarPath = "\(coldAppPath).aar"
+        var realInfo: [String: Any]? = nil
+
+        if fm.fileExists(atPath: "\(coldAppPath)/Contents/Info.plist") {
+            realInfo = NSDictionary(contentsOfFile: "\(coldAppPath)/Contents/Info.plist") as? [String: Any]
+        } else if fm.fileExists(atPath: aarPath) {
+            let tmpDir = "/tmp/appstage_plist_\(UUID().uuidString.prefix(8))"
+            try? fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+            defer { forceRemove(tmpDir) }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/aa")
+            proc.arguments = ["extract", "-i", aarPath, "-include-path", "Contents/Info.plist", "-d", tmpDir]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try? proc.run()
+            proc.waitUntilExit()
+
+            let extractedPlist = "\(tmpDir)/Contents/Info.plist"
+            if fm.fileExists(atPath: extractedPlist) {
+                realInfo = NSDictionary(contentsOfFile: extractedPlist) as? [String: Any]
+            }
+        }
+
+        guard let stubBinarySrc = [
+            Bundle.main.resourceURL?.appendingPathComponent("AppStageStub").path ?? "",
+            "/Applications/AppStage.app/Contents/Resources/AppStageStub"
+        ].first(where: { !$0.isEmpty && fm.isExecutableFile(atPath: $0) }) else {
+            return false
+        }
+
+        // Update binary + Info.plist inside masterStubPath (preserving existing copied icons!)
+        let stubBinDst = "\(masterStubPath)/Contents/MacOS/AppStageStub"
+        let stubPlistPath = "\(masterStubPath)/Contents/Info.plist"
+        guard fm.fileExists(atPath: stubPlistPath),
+              var stubPlist = NSDictionary(contentsOfFile: stubPlistPath) as? [String: Any] else {
+            return false
+        }
+
+        try? fm.removeItem(atPath: stubBinDst)
+        try? fm.copyItem(atPath: stubBinarySrc, toPath: stubBinDst)
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubBinDst)
+
+        let effectiveBID = (realInfo?["CFBundleIdentifier"] as? String) ?? bundleIdentifier
+        stubPlist["CFBundleIdentifier"] = effectiveBID
+        stubPlist["AppStageRealBundleIdentifier"] = effectiveBID
+        stubPlist["AppStageStub"] = true
+        stubPlist["AppStageTargetApp"] = appFileName
+        if let v = realInfo?["CFBundleShortVersionString"] { stubPlist["CFBundleShortVersionString"] = v }
+        if let v = realInfo?["CFBundleVersion"] { stubPlist["CFBundleVersion"] = v }
+        if let v = realInfo?["CFBundleName"] { stubPlist["CFBundleName"] = v }
+        if let v = realInfo?["CFBundleDisplayName"] { stubPlist["CFBundleDisplayName"] = v }
+        for key in ["CFBundleURLTypes", "CFBundleDocumentTypes", "UTExportedTypeDeclarations", "UTImportedTypeDeclarations", "LSApplicationCategoryType"] {
+            if let v = realInfo?[key] {
+                stubPlist[key] = v
+            }
+        }
+
+        do {
+            let data = try PropertyListSerialization.data(fromPropertyList: stubPlist, format: .xml, options: 0)
+            try data.write(to: URL(fileURLWithPath: stubPlistPath))
+        } catch {
+            log("Failed upgrading stub plist for \(appFileName): \(error)")
+            return false
+        }
+
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["--force", "--deep", "--sign", "-", masterStubPath]
+        sign.standardOutput = FileHandle.nullDevice
+        sign.standardError = FileHandle.nullDevice
+        try? sign.run()
+        sign.waitUntilExit()
+
+        // If /Applications/<App>.app is currently a stub, replace it with the upgraded master stub and register with LaunchServices
+        if fm.fileExists(atPath: activeAppPath),
+           let activeInfo = NSDictionary(contentsOfFile: "\(activeAppPath)/Contents/Info.plist"),
+           (activeInfo["AppStageStub"] as? Bool) == true {
+            let tmpStub = "/Applications/.\(appFileName).upgrade_tmp"
+            let oldStub = "/Applications/.\(appFileName).upgrade_old"
+            forceRemove(tmpStub)
+            forceRemove(oldStub)
+            do {
+                try fm.copyItem(atPath: masterStubPath, toPath: tmpStub)
+                try fm.moveItem(atPath: activeAppPath, toPath: oldStub)
+                try fm.moveItem(atPath: tmpStub, toPath: activeAppPath)
+                forceRemove(oldStub)
+            } catch {
+                if !fm.fileExists(atPath: activeAppPath) && fm.fileExists(atPath: oldStub) {
+                    try? fm.moveItem(atPath: oldStub, toPath: activeAppPath)
+                }
+                forceRemove(tmpStub)
+                return false
+            }
+            registerWithLaunchServices(activeAppPath, unregister: false)
+        }
+        return true
     }
 }

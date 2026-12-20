@@ -46,6 +46,7 @@ final class StageEngine: ObservableObject {
     private var persistedState = AppStagePersistedState()
     private var configuredFolders: [ManagedFolder] = []
     private var inFlight = Set<String>()
+    private var pendingLaunchURLs: [String: [String]] = [:]
     private var activeProcesses: [String: Process] = [:]
     private var cancelledKeys = Set<String>()
     private var graceTimers: [String: DispatchSourceTimer] = [:]
@@ -179,6 +180,7 @@ final class StageEngine: ObservableObject {
         launchAtLogin = FileManager.default.fileExists(atPath: launchAgentPath)
         refreshAllAsync()
         syncInitialStatuses()
+        upgradeLegacyStubsAsync()
         startUnixSocketServer()
         registerWorkspaceObservers()
 
@@ -570,10 +572,50 @@ final class StageEngine: ObservableObject {
         return fm.fileExists(atPath: archivePath(for: coldPath)) || fm.fileExists(atPath: coldPath)
     }
 
+    /// Automatically upgrades any older stubs (which used synthetic `com.appstage.stub.*` bundle IDs)
+    /// to carry the real `CFBundleIdentifier`, `CFBundleURLTypes`, and `CFBundleDocumentTypes`,
+    /// so macOS routes web links, custom URL schemes, Spotlight, and Open With straight to `/Applications/<App>.app`.
+    func upgradeLegacyStubsAsync() {
+        let currentApps = self.apps
+        guard !currentApps.isEmpty else { return }
+        scanQueue.async { [weak self] in
+            guard let self else { return }
+            var upgradedCount = 0
+            for app in currentApps {
+                let masterStub = "\(self.stubsDir)/\(app.appFileName)"
+                let plistPath = "\(masterStub)/Contents/Info.plist"
+                guard let info = NSDictionary(contentsOfFile: plistPath) else { continue }
+                let curBID = (info["CFBundleIdentifier"] as? String) ?? ""
+                let hasURLTypes = info["CFBundleURLTypes"] != nil
+                let needsUpgrade = curBID.hasPrefix("com.appstage.stub.") || curBID != app.bundleIdentifier || (app.appFileName == "Helium.app" && !hasURLTypes)
+                if needsUpgrade && DriveManager.isVolumeMounted(for: app.coldAppPath) {
+                    if ArchiveTransfer.upgradeStubFromArchiveOrApp(
+                        appFileName: app.appFileName,
+                        displayName: app.name,
+                        bundleIdentifier: app.bundleIdentifier,
+                        coldAppPath: app.coldAppPath,
+                        masterStubPath: masterStub,
+                        activeAppPath: app.activeAppPath,
+                        log: { self.log($0) }
+                    ) {
+                        upgradedCount += 1
+                    }
+                }
+            }
+            if upgradedCount > 0 {
+                self.log("Upgraded \(upgradedCount) app launcher stubs with real bundle IDs & URL scheme handlers")
+            }
+        }
+    }
+
     /// Detects whether an app is running — including self-bootstrapped runtimes like Discord Phoenix
     /// whose real binary launches from `~/Library/Application Support/discord/phoenix-*/Discord.app`.
+    /// Ignores transient `AppStageStub` launcher processes even though stubs share the real bundle ID.
     func isAppRunning(_ app: ManagedApp) -> Bool {
         for running in NSWorkspace.shared.runningApplications {
+            if running.executableURL?.lastPathComponent == "AppStageStub" {
+                continue
+            }
             if let bid = running.bundleIdentifier, bid == app.bundleIdentifier {
                 return true
             }
@@ -582,8 +624,9 @@ final class StageEngine: ObservableObject {
             }
         }
 
-        // Check activeAppPath binary
-        if pgrepMatches("^\(NSRegularExpression.escapedPattern(for: app.activeAppPath))/Contents/") {
+        // Check activeAppPath binary (skip if currently a stub bundle)
+        if !isStubBundle(at: app.activeAppPath),
+           pgrepMatches("^\(NSRegularExpression.escapedPattern(for: app.activeAppPath))/Contents/") {
             return true
         }
 
@@ -655,10 +698,16 @@ final class StageEngine: ObservableObject {
 
         stateLock.lock()
         if inFlight.contains(app.appFileName) {
+            if !urls.isEmpty {
+                var queued = pendingLaunchURLs[app.appFileName] ?? []
+                for u in urls where !queued.contains(u) { queued.append(u) }
+                pendingLaunchURLs[app.appFileName] = queued
+            }
             stateLock.unlock()
             return
         }
         inFlight.insert(app.appFileName)
+        pendingLaunchURLs.removeValue(forKey: app.appFileName)
         stateLock.unlock()
         clearCancelled(app.appFileName)
 
@@ -860,6 +909,7 @@ final class StageEngine: ObservableObject {
             }
 
             self.stateLock.lock()
+            let extraQueuedURLs = self.pendingLaunchURLs.removeValue(forKey: app.appFileName) ?? []
             self.persistedState.apps[app.appFileName] = PersistedAppState(
                 appFileName: app.appFileName,
                 isStagedOnNVMe: true,
@@ -869,10 +919,16 @@ final class StageEngine: ObservableObject {
             self.stateLock.unlock()
             self.saveState()
 
+            // Refresh LaunchServices registration so macOS immediately dispatches URLs to the real binary
+            ArchiveTransfer.registerWithLaunchServices(app.activeAppPath, unregister: false)
+
+            var allURLs = urls
+            for u in extraQueuedURLs where !allURLs.contains(u) { allURLs.append(u) }
+
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(t0))
-            self.log("Loaded \(app.name) to Mac SSD in \(elapsed)s (data dirs: \(stagedSlugs.count))")
+            self.log("Loaded \(app.name) to Mac SSD in \(elapsed)s (data dirs: \(stagedSlugs.count), urls: \(allURLs.count))")
             self.setStatus(app.appFileName, app.pinnedToNVMe ? .pinnedOnNVMe : .activeOnNVMe)
-            self.openRealApp(app, urls: urls)
+            self.openRealApp(app, urls: allURLs)
         }
     }
 
@@ -881,9 +937,14 @@ final class StageEngine: ObservableObject {
             let appURL = URL(fileURLWithPath: app.activeAppPath)
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
-            if !urls.isEmpty {
-                let fileURLs = urls.map { URL(fileURLWithPath: $0) }
-                NSWorkspace.shared.open(fileURLs, withApplicationAt: appURL, configuration: config)
+            let parsedURLs: [URL] = urls.compactMap { raw in
+                if raw.contains("://"), let u = URL(string: raw) {
+                    return u
+                }
+                return URL(fileURLWithPath: raw)
+            }
+            if !parsedURLs.isEmpty {
+                NSWorkspace.shared.open(parsedURLs, withApplicationAt: appURL, configuration: config)
             } else {
                 NSWorkspace.shared.openApplication(at: appURL, configuration: config)
             }
@@ -1033,6 +1094,7 @@ final class StageEngine: ObservableObject {
                     try fm.moveItem(atPath: app.activeAppPath, toPath: oldReal)
                     try fm.moveItem(atPath: tmpStub, toPath: app.activeAppPath)
                     ArchiveTransfer.forceRemove(oldReal)
+                    ArchiveTransfer.registerWithLaunchServices(app.activeAppPath, unregister: false)
                 } catch {
                     self.log("Stub swap failed for \(app.name): \(error)")
                     if !fm.fileExists(atPath: app.activeAppPath) && fm.fileExists(atPath: oldReal) {
@@ -1296,6 +1358,7 @@ final class StageEngine: ObservableObject {
                 try fm.moveItem(atPath: info.path, toPath: oldReal)
                 try fm.moveItem(atPath: tmpStub, toPath: info.path)
                 ArchiveTransfer.forceRemove(oldReal)
+                ArchiveTransfer.registerWithLaunchServices(info.path, unregister: false)
             } catch {
                 if !fm.fileExists(atPath: info.path) && fm.fileExists(atPath: oldReal) {
                     try? fm.moveItem(atPath: oldReal, toPath: info.path)
@@ -2676,6 +2739,8 @@ final class StageEngine: ObservableObject {
         ) { [weak self] note in
             guard let self,
                   let running = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            // Ignore transient stub launcher processes exiting right after handing off to AppStage
+            if running.executableURL?.lastPathComponent == "AppStageStub" { return }
             let bid = running.bundleIdentifier
             let urlPath = running.bundleURL?.path
 
@@ -2683,10 +2748,14 @@ final class StageEngine: ObservableObject {
                 ($0.bundleIdentifier == bid) || ($0.activeAppPath == urlPath)
             }) {
                 guard app.autoOffload && !app.pinnedToNVMe else { return }
+                self.stateLock.lock()
+                let currentlyStaging = self.inFlight.contains(app.appFileName)
+                self.stateLock.unlock()
+                if currentlyStaging || self.isStubBundle(at: app.activeAppPath) { return }
                 // Wait 1.2s so self-bootstrapped apps (like Discord Phoenix) have their child process running
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                     guard let self else { return }
-                    if self.isAppRunning(app) { return }
+                    if self.isAppRunning(app) || self.isStubBundle(at: app.activeAppPath) { return }
                     self.scheduleGraceOffload(for: app)
                 }
             }
