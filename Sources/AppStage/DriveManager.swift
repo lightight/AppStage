@@ -14,6 +14,31 @@ enum DriveManager {
         }
     }
 
+    /// Returns real available capacity in bytes without falling for macOS returning `Optional(0)`
+    /// from `volumeAvailableCapacityForImportantUsageKey` on freshly mounted external APFS volumes
+    /// before CacheDelete has indexed the volume.
+    private static func accurateFreeBytes(at path: String, vals: URLResourceValues?) -> Int64 {
+        let important = vals?.volumeAvailableCapacityForImportantUsage ?? 0
+        let standard = Int64(vals?.volumeAvailableCapacity ?? 0)
+
+        var sfsFree: Int64 = 0
+        var sfs = statfs()
+        if statfs(path, &sfs) == 0 {
+            sfsFree = Int64(sfs.f_bavail) * Int64(sfs.f_bsize)
+        }
+
+        var fsAttrFree: Int64 = 0
+        if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: path),
+           let n = attrs[.systemFreeSize] as? NSNumber {
+            fsAttrFree = n.int64Value
+        }
+
+        // Prefer important-usage when valid (>0) so purgeable APFS space is included,
+        // but never let a bogus 0 override real free space from volumeAvailableCapacity / statfs.
+        let baseline = max(standard, max(sfsFree, fsAttrFree))
+        return important > 0 ? max(important, baseline) : baseline
+    }
+
     static func internalStorage() -> InternalStorageInfo {
         let rootURL = URL(fileURLWithPath: "/")
         let keys: Set<URLResourceKey> = [
@@ -23,8 +48,7 @@ enum DriveManager {
         ]
         if let vals = try? rootURL.resourceValues(forKeys: keys) {
             let total = Int64(vals.volumeTotalCapacity ?? 0)
-            let free = vals.volumeAvailableCapacityForImportantUsage
-                ?? Int64(vals.volumeAvailableCapacity ?? 0)
+            let free = accurateFreeBytes(at: "/", vals: vals)
             return InternalStorageInfo(totalBytes: total, freeBytes: free)
         }
         if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: "/") {
@@ -59,7 +83,9 @@ enum DriveManager {
             let path = url.path
             if path == "/" || path.hasPrefix("/System/Volumes/") { continue }
             guard path.hasPrefix("/Volumes/") else { continue }
-            guard let vals = try? url.resourceValues(forKeys: Set(keys)) else { continue }
+            var freshURL = url
+            freshURL.removeAllCachedResourceValues()
+            guard let vals = try? freshURL.resourceValues(forKeys: Set(keys)) else { continue }
             if vals.volumeIsReadOnly == true { continue }
             if vals.volumeIsInternal == true { continue }
             if vals.volumeIsLocal == false { continue }
@@ -69,8 +95,7 @@ enum DriveManager {
             // Skip tiny boot/EFI/recovery/VM partitions under 4 GB
             if total < 4 * 1024 * 1024 * 1024 { continue }
 
-            let free = vals.volumeAvailableCapacityForImportantUsage
-                ?? Int64(vals.volumeAvailableCapacity ?? 0)
+            let free = accurateFreeBytes(at: path, vals: vals)
             let name = vals.volumeName ?? url.lastPathComponent
             let uuid = vals.volumeUUIDString ?? path
             let isRemovable = vals.volumeIsRemovable ?? false

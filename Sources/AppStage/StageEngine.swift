@@ -2858,6 +2858,7 @@ final class StageEngine: ObservableObject {
             self?.log("External drive connected — refreshing drives & reconciling")
             self?.refreshAllAsync()
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                self?.refreshDiskSpace()
                 self?.reconcileAll()
                 self?.reconcileStagedFiles()
             }
