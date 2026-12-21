@@ -197,8 +197,44 @@ struct DataDirMapping: Codable, Hashable, Identifiable {
     var id: String { slug }
     var slug: String
     var label: String
-    var symlinkPath: String       // e.g. ~/Library/Application Support/discord
+    var symlinkPath: String       // e.g. ~/Library/Application Support/discord (or in-place container path)
     var coldPath: String          // e.g. /Volumes/ExpansionDrive/AppSupport/discord
+    var stageInPlace: Bool = false // true for sandboxed Containers subdirs (extract/pack in place, no external symlink)
+
+    enum CodingKeys: String, CodingKey {
+        case slug
+        case label
+        case symlinkPath
+        case coldPath
+        case stageInPlace
+    }
+
+    init(slug: String, label: String, symlinkPath: String, coldPath: String, stageInPlace: Bool = false) {
+        self.slug = slug
+        self.label = label
+        self.symlinkPath = symlinkPath
+        self.coldPath = coldPath
+        self.stageInPlace = stageInPlace
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        slug = try c.decode(String.self, forKey: .slug)
+        label = try c.decode(String.self, forKey: .label)
+        symlinkPath = try c.decode(String.self, forKey: .symlinkPath)
+        coldPath = try c.decode(String.self, forKey: .coldPath)
+        stageInPlace = try c.decodeIfPresent(Bool.self, forKey: .stageInPlace) ?? false
+    }
+}
+
+struct DetectedAppDataDir: Identifiable, Hashable {
+    var id: String { path }
+    var path: String              // Canonical real directory path on Mac SSD
+    var category: String          // "App Support", "Caches", "Container", "WebKit", "HTTP Storage", "Logs", "Home Config", "Library"
+    var coldSubfolder: String     // Relative path under <drive>, e.g. "AppSupport/Spotify" or "AppData/Caches/com.spotify.client"
+    var label: String             // Human-readable label, e.g. "Spotify caches"
+    var sizeBytes: Int64
+    var stageInPlace: Bool        // true for sandboxed ~/Library/Containers/<bid>/Data/Library/*
 }
 
 struct ManagedApp: Codable, Hashable, Identifiable {
@@ -233,9 +269,14 @@ struct InstalledAppInfo: Identifiable, Hashable {
     var name: String
     var appFileName: String
     var bundleIdentifier: String
+    var bundleName: String? = nil
     var path: String
     var sizeBytes: Int64
-    var detectedDataPaths: [String]
+    var detectedDataDirs: [DetectedAppDataDir]
+
+    var detectedDataPaths: [String] { detectedDataDirs.map(\.path) }
+    var detectedDataBytes: Int64 { detectedDataDirs.reduce(0) { $0 + $1.sizeBytes } }
+    var totalBytes: Int64 { sizeBytes + detectedDataBytes }
 }
 
 // MARK: - Config & Persisted State (Backward-Compatible with v1)
@@ -249,6 +290,8 @@ struct AppStageConfig: Codable {
     var knownDrives: [SavedDriveRecord] = []
     var compressionMode: CompressionMode = .balanced
     var excludeDisposableCaches: Bool = true
+    var autoOffloadNewApps: Bool = false
+    var ignoredAutoOffloadApps: [String] = []
     var apps: [ManagedApp] = []
     var managedFolders: [ManagedFolder] = []
 
@@ -261,6 +304,8 @@ struct AppStageConfig: Codable {
         case knownDrives
         case compressionMode
         case excludeDisposableCaches
+        case autoOffloadNewApps
+        case ignoredAutoOffloadApps
         case apps
         case managedFolders
     }
@@ -274,6 +319,8 @@ struct AppStageConfig: Codable {
         knownDrives: [SavedDriveRecord] = [],
         compressionMode: CompressionMode = .balanced,
         excludeDisposableCaches: Bool = true,
+        autoOffloadNewApps: Bool = false,
+        ignoredAutoOffloadApps: [String] = [],
         apps: [ManagedApp] = [],
         managedFolders: [ManagedFolder] = []
     ) {
@@ -285,6 +332,8 @@ struct AppStageConfig: Codable {
         self.knownDrives = knownDrives
         self.compressionMode = compressionMode
         self.excludeDisposableCaches = excludeDisposableCaches
+        self.autoOffloadNewApps = autoOffloadNewApps
+        self.ignoredAutoOffloadApps = ignoredAutoOffloadApps
         self.apps = apps
         self.managedFolders = managedFolders
     }
@@ -299,6 +348,8 @@ struct AppStageConfig: Codable {
         knownDrives = try c.decodeIfPresent([SavedDriveRecord].self, forKey: .knownDrives) ?? []
         compressionMode = try c.decodeIfPresent(CompressionMode.self, forKey: .compressionMode) ?? .balanced
         excludeDisposableCaches = try c.decodeIfPresent(Bool.self, forKey: .excludeDisposableCaches) ?? true
+        autoOffloadNewApps = try c.decodeIfPresent(Bool.self, forKey: .autoOffloadNewApps) ?? false
+        ignoredAutoOffloadApps = try c.decodeIfPresent([String].self, forKey: .ignoredAutoOffloadApps) ?? []
         apps = try c.decodeIfPresent([ManagedApp].self, forKey: .apps) ?? []
         managedFolders = try c.decodeIfPresent([ManagedFolder].self, forKey: .managedFolders) ?? []
     }

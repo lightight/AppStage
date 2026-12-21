@@ -16,7 +16,7 @@ swiftc -O \
   "$ROOT/Sources/AppStageStub/main.swift" \
   -o "$BUILD_DIR/AppStageStub"
 
-echo "=== 2. Compiling AppStage 2.0 ($TARGET) ==="
+echo "=== 2. Compiling AppStage 2.0.4 ($TARGET) ==="
 swiftc -O \
   -parse-as-library \
   -target "$TARGET" \
@@ -175,9 +175,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.0.3</string>
+  <string>2.0.4</string>
   <key>CFBundleVersion</key>
-  <string>5</string>
+  <string>6</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>

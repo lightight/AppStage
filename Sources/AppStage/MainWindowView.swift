@@ -1652,6 +1652,14 @@ private struct AppsView: View {
                             Text("\(filteredMacApps.count)")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.secondary)
+                            if engine.autoOffloadNewApps {
+                                Text("Auto-offload new apps ON")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.green)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.12), in: Capsule())
+                            }
                             Spacer()
                             if engine.isScanningApps {
                                 ProgressView().controlSize(.mini)
@@ -1742,6 +1750,14 @@ private struct ManagedAppRow: View {
                     Text(app.driveName)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
+                    if !app.dataDirs.isEmpty {
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text("\(app.dataDirs.count) data \(app.dataDirs.count == 1 ? "folder" : "folders")")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                            .help(app.dataDirs.map { "\($0.label): \($0.symlinkPath)" }.joined(separator: "\n"))
+                    }
                 }
             }
 
@@ -1775,6 +1791,9 @@ private struct ManagedAppRow: View {
                         Button("Free Mac Space Now") {
                             engine.offloadApp(appFileName: app.appFileName)
                         }
+                    }
+                    Button("Move New App Data to Drive") {
+                        engine.adoptNewDataForApp(appFileName: app.appFileName)
                     }
                     Button("Reveal on \(app.driveName)") {
                         let aar = engine.archivePath(for: app.coldAppPath)
@@ -1827,13 +1846,23 @@ private struct MacInstalledAppRow: View {
                 Text(info.name)
                     .font(.system(size: 13.5, weight: .medium))
                 HStack(spacing: 6) {
-                    Text(formatByteCount(info.sizeBytes))
+                    Text(formatByteCount(info.totalBytes))
                         .font(.system(size: 11.5).monospacedDigit())
                         .foregroundStyle(.secondary)
-                    if !info.detectedDataPaths.isEmpty {
-                        Text("· includes app data")
-                            .font(.system(size: 11))
+                    if !info.detectedDataDirs.isEmpty {
+                        let count = info.detectedDataDirs.count
+                        let dataLabel = info.detectedDataBytes > 0
+                            ? "· +\(formatByteCount(info.detectedDataBytes)) data (\(count))"
+                            : "· includes app data (\(count))"
+                        let tooltip = info.detectedDataDirs.map { dd in
+                            let home = FileManager.default.homeDirectoryForCurrentUser.path
+                            let pretty = dd.path.hasPrefix(home) ? "~" + dd.path.dropFirst(home.count) : dd.path
+                            return "\(dd.category): \(pretty) (\(formatByteCount(dd.sizeBytes)))"
+                        }.joined(separator: "\n")
+                        Text(dataLabel)
+                            .font(.system(size: 11).monospacedDigit())
                             .foregroundStyle(.tertiary)
+                            .help("App bundle: \(formatByteCount(info.sizeBytes))\n\(tooltip)")
                     }
                 }
             }
@@ -2144,6 +2173,19 @@ private struct DrivesSettingsView: View {
                             }
                             .labelsHidden()
                             .frame(width: 165)
+                        }
+                        Divider().padding(.leading, 14)
+
+                        SettingsRow(
+                            title: "Auto-Offload Newly Installed Apps",
+                            subtitle: "Watches /Applications live and automatically moves newly installed apps and their data to your target drive"
+                        ) {
+                            Toggle("", isOn: Binding(
+                                get: { engine.autoOffloadNewApps },
+                                set: { engine.setAutoOffloadNewApps($0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
                         }
                         Divider().padding(.leading, 14)
 

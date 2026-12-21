@@ -328,6 +328,7 @@ enum DriveManager {
         }
 
         let presetByPath = Dictionary(uniqueKeysWithValues: PresetFolderKind.allCases.map { ($0.localPath, $0) })
+        let appDataPathsLower = Set(appDataPaths.map { $0.lowercased() })
         let skipNames: Set<String> = [".", "..", ".Trash", ".git", "node_modules", ".venv", "venv", "__pycache__"]
 
         func isDirectoryNotSymlink(_ path: String) -> Bool {
@@ -337,7 +338,7 @@ enum DriveManager {
         }
 
         func registerIfExternalSymlink(full: String, parentDir: String, name: String, category: String, displayNameOverride: String? = nil) {
-            if appDataPaths.contains(full) { return }
+            if appDataPathsLower.contains(full.lowercased()) { return }
             if byLocalPath[full] != nil { return }
             guard let dest = try? fm.destinationOfSymbolicLink(atPath: full) else { return }
             let resolved = dest.hasPrefix("/")
@@ -479,65 +480,484 @@ enum DriveManager {
         }
     }
 
-    // MARK: - Scan Movable Apps on Mac SSD
+    // MARK: - Canonical App Data Discovery (APFS Case-Insensitive Safe)
 
-    static func scanMovableMacApps(managedFileNames: Set<String>) -> [InstalledAppInfo] {
+    struct FileIdentity: Hashable {
+        let dev: dev_t
+        let ino: ino_t
+    }
+
+    static func fileIdentity(at path: String) -> FileIdentity? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        return FileIdentity(dev: st.st_dev, ino: st.st_ino)
+    }
+
+    /// Verifies `path` is a real, writable, non-symlink directory and returns its true on-disk canonical path + inode.
+    static func canonicalRealDirectory(at path: String) -> (canonicalPath: String, identity: FileIdentity)? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+
         let fm = FileManager.default
-        let appsDir = "/Applications"
-        guard let entries = try? fm.contentsOfDirectory(atPath: appsDir) else { return [] }
+        let url = URL(fileURLWithPath: path)
+        let canonical = (try? url.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath)
+            ?? (path as NSString).standardizingPath
+        let parent = (canonical as NSString).deletingLastPathComponent
+        guard fm.isWritableFile(atPath: canonical), fm.isWritableFile(atPath: parent) else { return nil }
+
+        return (canonical, FileIdentity(dev: st.st_dev, ino: st.st_ino))
+    }
+
+    /// Discovers real local Mac SSD data folders belonging to an app across Application Support
+    /// (including vendor-nested folders), Caches, WebKit, HTTPStorages, Logs, ~/Library/<App>,
+    /// sandboxed Containers data subdirs (staged in-place), and exact ~/.<app> config dotdirs.
+    /// Deduplicates by both inode (dev, ino) and case-insensitive canonical path so case-insensitive
+    /// APFS volumes never register the same folder twice.
+    static func discoverAppDataDirectories(
+        appName: String,
+        bundleName: String? = nil,
+        bundleDisplayName: String? = nil,
+        bundleIdentifier: String,
+        existingManagedPaths: Set<String> = [],
+        computeSizes: Bool = true
+    ) -> [DetectedAppDataDir] {
+        let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
+        let libraryDir = "\(home)/Library"
 
-        var results: [InstalledAppInfo] = []
-        for entry in entries.sorted() {
-            guard entry.hasSuffix(".app") else { continue }
-            if entry == "AppStage.app" { continue }
-            if managedFileNames.contains(entry) { continue }
+        // Protected folders that must never be moved or symlinked
+        let protectedLowerPaths: Set<String> = [
+            "\(libraryDir)/application support/appstage",
+            "\(libraryDir)/preferences",
+            "\(libraryDir)/keychains",
+            "\(libraryDir)/cookies"
+        ]
 
-            let fullPath = "\(appsDir)/\(entry)"
-            // Skip symlinks or stubs
-            if (try? fm.destinationOfSymbolicLink(atPath: fullPath)) != nil { continue }
-            let plistPath = "\(fullPath)/Contents/Info.plist"
-            guard let info = NSDictionary(contentsOfFile: plistPath) else { continue }
-            if (info["AppStageStub"] as? Bool) == true { continue }
+        var seenIdentities = Set<FileIdentity>()
+        var seenLowerPaths = protectedLowerPaths
 
-            let bid = (info["CFBundleIdentifier"] as? String) ?? ""
-            // Protect Apple built-in / App Store system apps & Xcode
-            if bid.hasPrefix("com.apple.") && bid != "com.apple.dt.Xcode" { continue }
-            if entry == "Safari.app" { continue }
+        for existing in existingManagedPaths {
+            let norm = (existing as NSString).standardizingPath
+            seenLowerPaths.insert(norm.lowercased())
+            if let fid = fileIdentity(at: norm) {
+                seenIdentities.insert(fid)
+            }
+        }
 
-            let displayName = String(entry.dropLast(4))
-            let size = ArchiveTransfer.allocatedBytes(at: fullPath)
+        // Build exact matching token sets (never loose substring matching)
+        let genericStopWords: Set<String> = [
+            "app", "client", "mac", "macos", "desktop", "helper", "agent", "service",
+            "player", "studio", "beta", "alpha", "pro", "lite", "free", "core", "data",
+            "cache", "caches", "config", "cloud", "sync", "files", "drive", "code",
+            "chat", "notes", "music", "video", "browser", "launcher", "viewer", "editor",
+            "reader", "manager", "updater", "installer", "uninstaller", "apple", "system",
+            "library", "application", "support", "containers", "preferences", "logs"
+        ]
 
-            // Detect matching Application Support data dir (non-symlinked, on Mac SSD)
-            var dataPaths: [String] = []
-            let candidates = [
-                "\(home)/Library/Application Support/\(displayName)",
-                "\(home)/Library/Application Support/\(displayName.lowercased())",
-                "\(home)/Library/Application Support/\(bid)"
-            ]
-            var seen = Set<String>()
-            for c in candidates where !c.hasSuffix("/") {
-                if seen.contains(c) { continue }
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: c, isDirectory: &isDir),
-                   isDir.boolValue,
-                   (try? fm.destinationOfSymbolicLink(atPath: c)) == nil {
-                    seen.insert(c)
-                    dataPaths.append(c)
+        let rawPrimaryNames = [appName, bundleName ?? "", bundleDisplayName ?? ""]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var primaryLower = Set<String>()
+        var expandedNameTokensLower = Set<String>()
+
+        func addVariants(for raw: String, isPrimary: Bool) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let low = trimmed.lowercased()
+            if isPrimary { primaryLower.insert(low) }
+            expandedNameTokensLower.insert(low)
+
+            // Spaceless and hyphenated variants (e.g. "Brave Browser" -> "brave-browser", "bravebrowser"; "Modrinth App" -> "modrinthapp")
+            if trimmed.contains(" ") {
+                let noSpaces = trimmed.replacingOccurrences(of: " ", with: "").lowercased()
+                let hyphenated = trimmed.replacingOccurrences(of: " ", with: "-").lowercased()
+                let underscored = trimmed.replacingOccurrences(of: " ", with: "_").lowercased()
+                if noSpaces.count >= 4 && !genericStopWords.contains(noSpaces) {
+                    expandedNameTokensLower.insert(noSpaces)
+                }
+                if hyphenated.count >= 4 && !genericStopWords.contains(hyphenated) {
+                    expandedNameTokensLower.insert(hyphenated)
+                }
+                if underscored.count >= 4 && !genericStopWords.contains(underscored) {
+                    expandedNameTokensLower.insert(underscored)
                 }
             }
 
-            results.append(InstalledAppInfo(
-                name: displayName,
-                appFileName: entry,
-                bundleIdentifier: bid.isEmpty ? "com.unknown.\(displayName.lowercased())" : bid,
-                path: fullPath,
+            // Strip common trailing edition/version tags like " (Beta)", " v2", " 20" if base name is specific enough
+            let stripped = trimmed
+                .replacingOccurrences(of: #"\s*\((Beta|Alpha|Canary|Nightly|Preview)\)$"#, with: "", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: #"\s+(v?\d+(\.\d+)*|Beta|Alpha|Desktop|App)$"#, with: "", options: [.regularExpression, .caseInsensitive])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty && stripped.lowercased() != low {
+                let sLow = stripped.lowercased()
+                if sLow.count >= 4 && !genericStopWords.contains(sLow) {
+                    expandedNameTokensLower.insert(sLow)
+                    if stripped.contains(" ") {
+                        let sNoSpace = stripped.replacingOccurrences(of: " ", with: "").lowercased()
+                        let sHyphen = stripped.replacingOccurrences(of: " ", with: "-").lowercased()
+                        if sNoSpace.count >= 4 && !genericStopWords.contains(sNoSpace) { expandedNameTokensLower.insert(sNoSpace) }
+                        if sHyphen.count >= 4 && !genericStopWords.contains(sHyphen) { expandedNameTokensLower.insert(sHyphen) }
+                    }
+                }
+            }
+        }
+
+        for name in rawPrimaryNames {
+            addVariants(for: name, isPrimary: true)
+        }
+
+        let bidClean = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bidLower = (!bidClean.isEmpty && !bidClean.hasPrefix("com.unknown.")) ? bidClean.lowercased() : ""
+
+        // Extract reverse-DNS vendor hint (e.g. "brave" from "com.brave.Browser", "kalkman" from "uk.co.kalkman.beamer")
+        let vendorHint: String? = {
+            guard !bidLower.isEmpty else { return nil }
+            let comps = bidLower.split(separator: ".").map(String.init)
+            let tlds: Set<String> = ["com", "org", "net", "io", "app", "dev", "co", "uk", "me", "ai", "gg", "tv", "ch", "de", "fr", "jp", "ca", "au", "eu", "info"]
+            let genericVendors: Set<String> = ["apple", "todesktop", "electron", "github", "unknown", "local", "macos", "desktop"]
+            var idx = 0
+            while idx < comps.count - 1 && tlds.contains(comps[idx]) {
+                idx += 1
+            }
+            guard idx < comps.count - 1 else { return nil }
+            let candidate = comps[idx]
+            guard candidate.count >= 4, !genericVendors.contains(candidate) else { return nil }
+            return candidate
+        }()
+
+        var results: [DetectedAppDataDir] = []
+
+        func overlapsExisting(_ canonicalLower: String) -> Bool {
+            for r in results {
+                let existingLower = r.path.lowercased()
+                if canonicalLower == existingLower
+                    || canonicalLower.hasPrefix(existingLower + "/")
+                    || existingLower.hasPrefix(canonicalLower + "/") {
+                    return true
+                }
+            }
+            return false
+        }
+
+        func tryRegister(
+            path: String,
+            category: String,
+            coldSubfolder: String,
+            label: String,
+            stageInPlace: Bool,
+            requireNonEmpty: Bool = false
+        ) {
+            guard let info = canonicalRealDirectory(at: path) else { return }
+            let lower = info.canonicalPath.lowercased()
+            if seenIdentities.contains(info.identity) || seenLowerPaths.contains(lower) { return }
+            if overlapsExisting(lower) { return }
+
+            let contents = (try? fm.contentsOfDirectory(atPath: info.canonicalPath)) ?? []
+            if requireNonEmpty && contents.isEmpty { return }
+
+            let size: Int64
+            if !computeSizes || contents.isEmpty {
+                size = 0
+            } else {
+                size = ArchiveTransfer.allocatedBytes(at: info.canonicalPath)
+            }
+
+            seenIdentities.insert(info.identity)
+            seenLowerPaths.insert(lower)
+            results.append(DetectedAppDataDir(
+                path: info.canonicalPath,
+                category: category,
+                coldSubfolder: coldSubfolder,
+                label: label,
                 sizeBytes: size,
-                detectedDataPaths: dataPaths
+                stageInPlace: stageInPlace
             ))
         }
 
+        func matchesNameOrBID(_ entry: String, allowNameMatch: Bool = true) -> Bool {
+            let low = entry.lowercased()
+            if !bidLower.isEmpty && low == bidLower { return true }
+            if allowNameMatch && expandedNameTokensLower.contains(low) { return true }
+            return false
+        }
+
+        // 1. ~/Library/Application Support (top-level + 1-level vendor-nested folders like BraveSoftware/Brave-Browser)
+        let appSupportRoot = "\(libraryDir)/Application Support"
+        let skipSupportVendors: Set<String> = [
+            "appstage", "apple", "clouddocs", "mobilesync", "crashreporter",
+            "addressbook", "syncservices", "fileprovider", "knowledge", "icloud",
+            "com.apple.sharedfilelist", "com.apple.tcc", "callhistorydb", "dock"
+        ]
+        if let entries = try? fm.contentsOfDirectory(atPath: appSupportRoot) {
+            for entry in entries.sorted() {
+                if entry.hasPrefix(".") { continue }
+                let low = entry.lowercased()
+                if low == "appstage" || low.hasPrefix("com.apple.") && low != bidLower { continue }
+                let full = "\(appSupportRoot)/\(entry)"
+
+                if matchesNameOrBID(entry, allowNameMatch: true) {
+                    tryRegister(
+                        path: full,
+                        category: "App Support",
+                        coldSubfolder: "AppSupport/\(entry)",
+                        label: "\(appName) data",
+                        stageInPlace: false
+                    )
+                } else if !skipSupportVendors.contains(low),
+                          let vHint = vendorHint,
+                          low.contains(vHint),
+                          canonicalRealDirectory(at: full) != nil,
+                          let subEntries = try? fm.contentsOfDirectory(atPath: full) {
+                    for sub in subEntries.sorted() where !sub.hasPrefix(".") {
+                        if matchesNameOrBID(sub, allowNameMatch: true) {
+                            tryRegister(
+                                path: "\(full)/\(sub)",
+                                category: "App Support",
+                                coldSubfolder: "AppSupport/\(entry)-\(sub)",
+                                label: "\(appName) data",
+                                stageInPlace: false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. ~/Library/Caches
+        let cachesRoot = "\(libraryDir)/Caches"
+        if let entries = try? fm.contentsOfDirectory(atPath: cachesRoot) {
+            for entry in entries.sorted() {
+                if entry.hasPrefix(".") { continue }
+                let low = entry.lowercased()
+                if low.hasPrefix("com.apple.") && low != bidLower { continue }
+                if matchesNameOrBID(entry, allowNameMatch: true) {
+                    tryRegister(
+                        path: "\(cachesRoot)/\(entry)",
+                        category: "Caches",
+                        coldSubfolder: "AppData/Caches/\(entry)",
+                        label: "\(appName) caches",
+                        stageInPlace: false
+                    )
+                }
+            }
+        }
+
+        // 3. ~/Library/WebKit
+        let webKitRoot = "\(libraryDir)/WebKit"
+        if let entries = try? fm.contentsOfDirectory(atPath: webKitRoot) {
+            for entry in entries.sorted() {
+                if entry.hasPrefix(".") { continue }
+                let low = entry.lowercased()
+                if low.hasPrefix("com.apple.") && low != bidLower { continue }
+                if matchesNameOrBID(entry, allowNameMatch: true) {
+                    tryRegister(
+                        path: "\(webKitRoot)/\(entry)",
+                        category: "WebKit",
+                        coldSubfolder: "AppData/WebKit/\(entry)",
+                        label: "\(appName) WebKit",
+                        stageInPlace: false
+                    )
+                }
+            }
+        }
+
+        // 4. ~/Library/HTTPStorages (exact bundle identifier match)
+        let httpRoot = "\(libraryDir)/HTTPStorages"
+        if !bidLower.isEmpty, let entries = try? fm.contentsOfDirectory(atPath: httpRoot) {
+            for entry in entries.sorted() {
+                if entry.lowercased() == bidLower {
+                    tryRegister(
+                        path: "\(httpRoot)/\(entry)",
+                        category: "HTTP Storage",
+                        coldSubfolder: "AppData/HTTPStorages/\(entry)",
+                        label: "\(appName) HTTP storage",
+                        stageInPlace: false
+                    )
+                }
+            }
+        }
+
+        // 5. ~/Library/Logs
+        let logsRoot = "\(libraryDir)/Logs"
+        if let entries = try? fm.contentsOfDirectory(atPath: logsRoot) {
+            for entry in entries.sorted() {
+                if entry.hasPrefix(".") { continue }
+                if matchesNameOrBID(entry, allowNameMatch: true) {
+                    tryRegister(
+                        path: "\(logsRoot)/\(entry)",
+                        category: "Logs",
+                        coldSubfolder: "AppData/Logs/\(entry)",
+                        label: "\(appName) logs",
+                        stageInPlace: false
+                    )
+                }
+            }
+        }
+
+        // 6. Direct ~/Library/<AppName> (e.g. ~/Library/Roblox), strictly guarding all Apple ~/Library folders
+        let systemLibraryDirs: Set<String> = [
+            "accounts", "application scripts", "application support", "assistant", "audio",
+            "autosave information", "biome", "caches", "calendars", "callservices",
+            "colorpickers", "colors", "colorsync", "compositions", "containers", "cookies",
+            "coredata", "corefollowup", "daemon containers", "developer", "dictionaries",
+            "favorites", "fontcollections", "fonts", "frameworks", "frontboard", "gamekit",
+            "group containers", "homekit", "httpstorages", "identityservices", "input methods",
+            "internet plug-ins", "keyboard", "keyboard layouts", "keyboardservices", "keychains",
+            "languagemodeling", "launchagents", "logs", "mail", "maps", "mediastream",
+            "messages", "metadata", "mobile documents", "passkit", "pdf services",
+            "personalizationportrait", "preferencepanes", "preferences", "printers", "quicklook",
+            "receipts", "reminders", "safari", "safarisafebrowsing", "saved application state",
+            "screen savers", "screenrecordings", "scripts", "search", "services", "sharing",
+            "siri", "sounds", "speech", "spelling", "spotlight", "staging", "suggestions",
+            "syncedpreferences", "syncservices", "translation", "trial", "voices", "weather",
+            "webkit", "workflows"
+        ]
+        if let entries = try? fm.contentsOfDirectory(atPath: libraryDir) {
+            for entry in entries.sorted() {
+                if entry.hasPrefix(".") { continue }
+                let low = entry.lowercased()
+                guard low.count >= 4, !systemLibraryDirs.contains(low), !genericStopWords.contains(low) else { continue }
+                if primaryLower.contains(low) {
+                    tryRegister(
+                        path: "\(libraryDir)/\(entry)",
+                        category: "Library",
+                        coldSubfolder: "AppData/Library/\(entry)",
+                        label: "\(appName) library data",
+                        stageInPlace: false
+                    )
+                }
+            }
+        }
+
+        // 7. Sandboxed App Containers (~/Library/Containers/<bundleID>/Data/Library/*)
+        // Staged IN-PLACE (stageInPlace = true) so macOS App Sandbox never rejects cross-container symlinks!
+        if !bidLower.isEmpty && !bidLower.hasPrefix("com.apple.") {
+            let containerLibRoot = "\(libraryDir)/Containers/\(bidClean)/Data/Library"
+            if canonicalRealDirectory(at: containerLibRoot) != nil {
+                let containerSubdirs: [(sub: String, slugTag: String, desc: String)] = [
+                    ("Application Support", "ApplicationSupport", "container data"),
+                    ("Caches", "Caches", "container caches"),
+                    ("WebKit", "WebKit", "container WebKit"),
+                    ("HTTPStorages", "HTTPStorages", "container HTTP storage"),
+                    ("Logs", "Logs", "container logs")
+                ]
+                for item in containerSubdirs {
+                    let subPath = "\(containerLibRoot)/\(item.sub)"
+                    tryRegister(
+                        path: subPath,
+                        category: "Container",
+                        coldSubfolder: "AppData/Containers/\(bidClean)/\(item.slugTag)",
+                        label: "\(appName) \(item.desc)",
+                        stageInPlace: true,
+                        requireNonEmpty: true
+                    )
+                }
+            }
+        }
+
+        // 8. Exact Home dotfiles ~/.<app> (e.g. ~/.cursor), guarding system/toolchain/shell dotdirs
+        let protectedDotDirs: Set<String> = [
+            "ssh", "gnupg", "aws", "kube", "git", "config", "cache", "local", "npm",
+            "yarn", "pnpm", "cargo", "rustup", "bun", "pyenv", "nvm", "rbenv", "conda",
+            "docker", "trash", "zsh_sessions", "bash_sessions", "oh-my-zsh", "t3",
+            "gemini", "antigravity", "swiftpm", "gradle", "m2", "cocoapods", "android"
+        ]
+        for primary in primaryLower {
+            guard primary.count >= 4,
+                  !primary.contains(" "),
+                  !protectedDotDirs.contains(primary),
+                  !genericStopWords.contains(primary),
+                  primary.range(of: #"^[a-z0-9][a-z0-9_-]*$"#, options: .regularExpression) != nil else {
+                continue
+            }
+            let dotPath = "\(home)/.\(primary)"
+            tryRegister(
+                path: dotPath,
+                category: "Home Config",
+                coldSubfolder: "AppData/HomeConfig/dot-\(primary)",
+                label: "\(appName) config",
+                stageInPlace: false
+            )
+        }
+
         return results.sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+
+    // MARK: - Scan Movable Apps on Mac SSD
+
+    static func inspectMovableMacApp(
+        at fullPath: String,
+        managedFileNames: Set<String>,
+        existingManagedDataPaths: Set<String> = [],
+        computeSizes: Bool = true
+    ) -> InstalledAppInfo? {
+        let entry = (fullPath as NSString).lastPathComponent
+        guard entry.hasSuffix(".app"), !entry.hasPrefix(".") else { return nil }
+        if entry == "AppStage.app" || entry == "Safari.app" { return nil }
+        if managedFileNames.contains(entry) { return nil }
+
+        // Skip symlinks or stubs
+        var st = stat()
+        guard lstat(fullPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        let plistPath = "\(fullPath)/Contents/Info.plist"
+        guard let info = NSDictionary(contentsOfFile: plistPath) else { return nil }
+        if (info["AppStageStub"] as? Bool) == true { return nil }
+
+        let bid = (info["CFBundleIdentifier"] as? String) ?? ""
+        // Protect Apple built-in / App Store system apps (allow Xcode)
+        if bid.hasPrefix("com.apple.") && bid != "com.apple.dt.Xcode" { return nil }
+
+        let displayName = String(entry.dropLast(4))
+        let bundleName = info["CFBundleName"] as? String
+        let bundleDisplayName = info["CFBundleDisplayName"] as? String
+        let size = computeSizes ? ArchiveTransfer.allocatedBytes(at: fullPath) : 0
+        let resolvedBid = bid.isEmpty ? "com.unknown.\(displayName.lowercased())" : bid
+
+        let dataDirs = discoverAppDataDirectories(
+            appName: displayName,
+            bundleName: bundleName,
+            bundleDisplayName: bundleDisplayName,
+            bundleIdentifier: resolvedBid,
+            existingManagedPaths: existingManagedDataPaths,
+            computeSizes: computeSizes
+        )
+
+        return InstalledAppInfo(
+            name: displayName,
+            appFileName: entry,
+            bundleIdentifier: resolvedBid,
+            bundleName: bundleName,
+            path: fullPath,
+            sizeBytes: size,
+            detectedDataDirs: dataDirs
+        )
+    }
+
+    static func scanMovableMacApps(
+        managedFileNames: Set<String>,
+        existingManagedDataPaths: Set<String> = []
+    ) -> [InstalledAppInfo] {
+        let fm = FileManager.default
+        let appsDir = "/Applications"
+        guard let entries = try? fm.contentsOfDirectory(atPath: appsDir) else { return [] }
+
+        var results: [InstalledAppInfo] = []
+        for entry in entries.sorted() {
+            guard entry.hasSuffix(".app"), !entry.hasPrefix(".") else { continue }
+            let fullPath = "\(appsDir)/\(entry)"
+            if let info = inspectMovableMacApp(
+                at: fullPath,
+                managedFileNames: managedFileNames,
+                existingManagedDataPaths: existingManagedDataPaths,
+                computeSizes: true
+            ) {
+                results.append(info)
+            }
+        }
+
+        return results.sorted { $0.totalBytes > $1.totalBytes }
     }
 
     // MARK: - Sequential Drive Speed Test

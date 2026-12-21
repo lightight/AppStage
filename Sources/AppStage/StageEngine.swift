@@ -29,6 +29,7 @@ final class StageEngine: ObservableObject {
     @Published var knownDrives: [SavedDriveRecord] = []
     @Published var compressionMode: CompressionMode = .balanced
     @Published var excludeDisposableCaches: Bool = true
+    @Published var autoOffloadNewApps: Bool = false
     @Published var launchAtLogin: Bool = false
 
     // Paths
@@ -45,6 +46,14 @@ final class StageEngine: ObservableObject {
     // Internal synchronization
     private var persistedState = AppStagePersistedState()
     private var configuredFolders: [ManagedFolder] = []
+    private var ignoredAutoOffloadApps = Set<String>()
+    private var baselineApplications = Set<String>()
+    private var lastObservedMovableApps = Set<String>()
+    private var pendingAutoOffloadApps = Set<String>()
+    private var verifyingAutoOffloadApps = Set<String>()
+    private var applicationsWatcherFD: Int32 = -1
+    private var applicationsWatcher: DispatchSourceFileSystemObject?
+    private var applicationsDebounceWorkItem: DispatchWorkItem?
     private var inFlight = Set<String>()
     private var pendingLaunchURLs: [String: [String]] = [:]
     private var activeProcesses: [String: Process] = [:]
@@ -218,7 +227,7 @@ final class StageEngine: ObservableObject {
     // MARK: - Lifecycle
 
     func start() {
-        log("AppStage 2.0 starting...")
+        log("AppStage 2.0.4 starting...")
         loadConfig()
         loadState()
         launchAtLogin = FileManager.default.fileExists(atPath: launchAgentPath)
@@ -227,6 +236,7 @@ final class StageEngine: ObservableObject {
         upgradeLegacyStubsAsync()
         startUnixSocketServer()
         registerWorkspaceObservers()
+        startApplicationsWatcher()
 
         reconcileTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
             self?.reconcileAll()
@@ -241,6 +251,7 @@ final class StageEngine: ObservableObject {
 
     func stop() {
         reconcileTimer?.invalidate()
+        stopApplicationsWatcher()
         if serverSocketFD >= 0 {
             close(serverSocketFD)
             serverSocketFD = -1
@@ -291,6 +302,8 @@ final class StageEngine: ObservableObject {
         self.knownDrives = cfg.knownDrives
         self.compressionMode = cfg.compressionMode
         self.excludeDisposableCaches = cfg.excludeDisposableCaches
+        self.autoOffloadNewApps = cfg.autoOffloadNewApps
+        self.ignoredAutoOffloadApps = Set(cfg.ignoredAutoOffloadApps)
         if let dp = cfg.defaultDrivePath, !dp.isEmpty {
             self.selectedDrivePath = dp
         }
@@ -298,6 +311,10 @@ final class StageEngine: ObservableObject {
     }
 
     func saveConfig() {
+        stateLock.lock()
+        let ignoredSnapshot = Array(ignoredAutoOffloadApps).sorted()
+        stateLock.unlock()
+
         let cfg = AppStageConfig(
             version: 3,
             defaultGraceSeconds: defaultGraceSeconds,
@@ -307,6 +324,8 @@ final class StageEngine: ObservableObject {
             knownDrives: knownDrives,
             compressionMode: compressionMode,
             excludeDisposableCaches: excludeDisposableCaches,
+            autoOffloadNewApps: autoOffloadNewApps,
+            ignoredAutoOffloadApps: ignoredSnapshot,
             apps: apps,
             managedFolders: configuredFolders
         )
@@ -315,6 +334,25 @@ final class StageEngine: ObservableObject {
         if let data = try? enc.encode(cfg) {
             try? data.write(to: URL(fileURLWithPath: configPath))
         }
+    }
+
+    func setAutoOffloadNewApps(_ enabled: Bool) {
+        autoOffloadNewApps = enabled
+        if enabled {
+            // Snapshot current /Applications so enabling the toggle only moves newly installed apps going forward
+            let current = currentApplicationsSnapshot()
+            stateLock.lock()
+            baselineApplications = current
+            stateLock.unlock()
+            log("Enabled Auto-Offload for newly installed apps in /Applications")
+        } else {
+            stateLock.lock()
+            pendingAutoOffloadApps.removeAll()
+            verifyingAutoOffloadApps.removeAll()
+            stateLock.unlock()
+            log("Disabled Auto-Offload for newly installed apps")
+        }
+        saveConfig()
     }
 
     private func loadState() {
@@ -559,10 +597,347 @@ final class StageEngine: ObservableObject {
         scanQueue.async { [weak self] in
             guard let self else { return }
             let managedNames = Set(self.apps.map { $0.appFileName })
-            let found = DriveManager.scanMovableMacApps(managedFileNames: managedNames)
+            let existingData = self.allManagedDataPaths()
+            let found = DriveManager.scanMovableMacApps(
+                managedFileNames: managedNames,
+                existingManagedDataPaths: existingData
+            )
+            let foundNames = Set(found.map(\.appFileName))
+            self.stateLock.lock()
+            self.lastObservedMovableApps = foundNames
+            self.stateLock.unlock()
             DispatchQueue.main.async {
                 self.installedMacApps = found
                 self.isScanningApps = false
+            }
+        }
+    }
+
+    private func allManagedDataPaths() -> Set<String> {
+        var paths = Set<String>()
+        for app in apps {
+            for dd in app.dataDirs {
+                paths.insert(dd.symlinkPath)
+            }
+        }
+        for folder in configuredFolders {
+            paths.insert(folder.localPath)
+        }
+        for folder in managedFolders {
+            paths.insert(folder.localPath)
+        }
+        return paths
+    }
+
+    // MARK: - Data Directory Helpers (APFS-Safe & Sandbox In-Place Safe)
+
+    private func isRealDirectory(_ path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    private func isRealNonEmptyDirectory(_ path: String) -> Bool {
+        guard isRealDirectory(path) else { return false }
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: path) else { return false }
+        return !items.isEmpty
+    }
+
+    /// Atomically replaces a real directory with an empty directory of the same permissions (for sandboxed in-place offload).
+    private func replaceDirectoryWithEmptyDir(at path: String) -> Bool {
+        let fm = FileManager.default
+        var st = stat()
+        let perms = (lstat(path, &st) == 0) ? (st.st_mode & 0o777) : 0o700
+        let emptyTmp = "\(path).appstage_empty_\(UUID().uuidString.prefix(6))"
+        let backupOld = "\(path).appstage_old_\(UUID().uuidString.prefix(6))"
+        ArchiveTransfer.forceRemove(emptyTmp)
+        ArchiveTransfer.forceRemove(backupOld)
+        do {
+            try fm.createDirectory(
+                atPath: emptyTmp,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: perms)]
+            )
+            try fm.moveItem(atPath: path, toPath: backupOld)
+            try fm.moveItem(atPath: emptyTmp, toPath: path)
+            ArchiveTransfer.forceRemove(backupOld)
+            return true
+        } catch {
+            if !fm.fileExists(atPath: path) && fm.fileExists(atPath: backupOld) {
+                try? fm.moveItem(atPath: backupOld, toPath: path)
+            }
+            ArchiveTransfer.forceRemove(emptyTmp)
+            return false
+        }
+    }
+
+    /// Atomically swaps a prepared staging directory into `targetPath` (over an existing empty or old directory).
+    private func swapPreparedDirectory(_ preparedTmp: String, into targetPath: String) -> Bool {
+        let fm = FileManager.default
+        let backupOld = "\(targetPath).appstage_swap_\(UUID().uuidString.prefix(6))"
+        ArchiveTransfer.forceRemove(backupOld)
+        do {
+            let parent = (targetPath as NSString).deletingLastPathComponent
+            try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
+            var existed = false
+            var st = stat()
+            if lstat(targetPath, &st) == 0 {
+                existed = true
+                try fm.moveItem(atPath: targetPath, toPath: backupOld)
+            }
+            try fm.moveItem(atPath: preparedTmp, toPath: targetPath)
+            if existed {
+                ArchiveTransfer.forceRemove(backupOld)
+            }
+            return true
+        } catch {
+            if !fm.fileExists(atPath: targetPath) && fm.fileExists(atPath: backupOld) {
+                try? fm.moveItem(atPath: backupOld, toPath: targetPath)
+            }
+            ArchiveTransfer.forceRemove(preparedTmp)
+            return false
+        }
+    }
+
+    private func sanitizeSlugPart(_ raw: String) -> String {
+        let s = raw.lowercased()
+            .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return s.isEmpty ? "data" : s
+    }
+
+    private func uniqueDataSlug(appName: String, category: String, baseName: String, usedSlugs: inout Set<String>) -> String {
+        let base = "\(sanitizeSlugPart(appName))-\(sanitizeSlugPart(category))-\(sanitizeSlugPart(baseName))"
+        var candidate = base
+        var n = 2
+        while usedSlugs.contains(candidate.lowercased()) {
+            candidate = "\(base)-\(n)"
+            n += 1
+        }
+        usedSlugs.insert(candidate.lowercased())
+        return candidate
+    }
+
+    private func uniqueColdDataPath(
+        drivePath: String,
+        preferredSubfolder: String,
+        slug: String,
+        usedColdLower: inout Set<String>
+    ) -> String {
+        let preferred = "\(drivePath)/\(preferredSubfolder)"
+        if !usedColdLower.contains(preferred.lowercased()) {
+            usedColdLower.insert(preferred.lowercased())
+            return preferred
+        }
+        let parent = (preferred as NSString).deletingLastPathComponent
+        var candidate = "\(parent)/\(slug)"
+        var n = 2
+        while usedColdLower.contains(candidate.lowercased()) {
+            candidate = "\(parent)/\(slug)-\(n)"
+            n += 1
+        }
+        usedColdLower.insert(candidate.lowercased())
+        return candidate
+    }
+
+    private func bundleNamesForApp(_ app: ManagedApp) -> (bundleName: String?, bundleDisplayName: String?) {
+        let candidatePlists = [
+            "\(app.activeAppPath)/Contents/Info.plist",
+            "\(stubsDir)/\(app.appFileName)/Contents/Info.plist"
+        ]
+        for plistPath in candidatePlists {
+            if let info = NSDictionary(contentsOfFile: plistPath) {
+                let bn = info["CFBundleName"] as? String
+                let bdn = info["CFBundleDisplayName"] as? String
+                if bn != nil || bdn != nil {
+                    return (bn, bdn)
+                }
+            }
+        }
+        return (nil, nil)
+    }
+
+    /// Discovers and offloads any newly created local data directories for an already-managed app (safe to call on offload or manually).
+    private func discoverAndAdoptNewDataDirs(
+        for app: ManagedApp,
+        transferKey: String,
+        transferTitle: String,
+        iconPath: String,
+        isCancellable: Bool
+    ) -> (addedMappings: [DataDirMapping], addedBytes: Int64) {
+        let fm = FileManager.default
+        let names = bundleNamesForApp(app)
+        let existingPaths = allManagedDataPaths()
+        let discovered = DriveManager.discoverAppDataDirectories(
+            appName: app.name,
+            bundleName: names.bundleName,
+            bundleDisplayName: names.bundleDisplayName,
+            bundleIdentifier: app.bundleIdentifier,
+            existingManagedPaths: existingPaths,
+            computeSizes: true
+        )
+        guard !discovered.isEmpty else { return ([], 0) }
+
+        var usedSlugs = Set(apps.flatMap { $0.dataDirs.map { $0.slug.lowercased() } })
+        var usedColdLower = Set(apps.flatMap { $0.dataDirs.map { $0.coldPath.lowercased() } })
+        var seenIdentities = Set<DriveManager.FileIdentity>()
+
+        var addedMappings: [DataDirMapping] = []
+        var addedBytes: Int64 = 0
+
+        for detected in discovered {
+            if isCancelled(transferKey) { break }
+            guard let real = DriveManager.canonicalRealDirectory(at: detected.path) else { continue }
+            if seenIdentities.contains(real.identity) { continue }
+            seenIdentities.insert(real.identity)
+
+            let srcData = real.canonicalPath
+            let baseName = (srcData as NSString).lastPathComponent
+            let slug = uniqueDataSlug(appName: app.name, category: detected.category, baseName: baseName, usedSlugs: &usedSlugs)
+            let coldDataPath = uniqueColdDataPath(
+                drivePath: app.drivePath,
+                preferredSubfolder: detected.coldSubfolder,
+                slug: slug,
+                usedColdLower: &usedColdLower
+            )
+            let dataAAR = archivePath(for: coldDataPath)
+            let dataSize = detected.sizeBytes > 0 ? detected.sizeBytes : ArchiveTransfer.allocatedBytes(at: srcData)
+
+            let packOK = ArchiveTransfer.packArchive(
+                srcDir: srcData,
+                to: dataAAR,
+                compression: compressionMode,
+                excludeCaches: excludeDisposableCaches,
+                expectedSourceBytes: dataSize,
+                registerProcess: { self.registerProcess($0, forKey: transferKey) },
+                unregisterProcess: { self.unregisterProcess(forKey: transferKey) },
+                isCancelled: { self.isCancelled(transferKey) },
+                onProgress: { upd in
+                    self.upsertTransfer(ActiveTransfer(
+                        id: transferKey,
+                        title: transferTitle,
+                        subtitle: "Saving new \(detected.label)…",
+                        detail: upd.detailText,
+                        progress: upd.fraction,
+                        speedBytesPerSec: upd.speedBytesPerSec,
+                        iconPath: iconPath,
+                        isCancellable: isCancellable
+                    ))
+                },
+                log: { self.log($0) }
+            )
+            guard packOK else {
+                unlink(dataAAR)
+                continue
+            }
+
+            try? fm.createDirectory(atPath: coldDataPath, withIntermediateDirectories: true)
+            let finalized: Bool
+            if detected.stageInPlace {
+                finalized = replaceDirectoryWithEmptyDir(at: srcData)
+            } else {
+                let backupData = "\(srcData).appstage_old"
+                ArchiveTransfer.forceRemove(backupData)
+                do {
+                    try fm.moveItem(atPath: srcData, toPath: backupData)
+                    if ArchiveTransfer.atomicSymlink(target: coldDataPath, at: srcData) {
+                        ArchiveTransfer.forceRemove(backupData)
+                        finalized = true
+                    } else {
+                        try? fm.moveItem(atPath: backupData, toPath: srcData)
+                        finalized = false
+                    }
+                } catch {
+                    log("Skipped adopting data dir \(srcData): \(error)")
+                    finalized = false
+                }
+            }
+
+            if finalized {
+                addedBytes += dataSize
+                addedMappings.append(DataDirMapping(
+                    slug: slug,
+                    label: detected.label,
+                    symlinkPath: srcData,
+                    coldPath: coldDataPath,
+                    stageInPlace: detected.stageInPlace
+                ))
+                log("Adopted new app data for \(app.name): \(srcData) (\(ByteCountFormatter.string(fromByteCount: dataSize, countStyle: .file)))")
+            } else {
+                unlink(dataAAR)
+            }
+        }
+
+        return (addedMappings, addedBytes)
+    }
+
+    /// Manually scans and moves any newly created local data directories for an already-managed offloaded app.
+    func adoptNewDataForApp(appFileName: String) {
+        guard let app = apps.first(where: { $0.appFileName == appFileName }) else { return }
+        if isAppRunning(app) {
+            reportError("Please quit \(app.name) before moving its app data to \(app.driveName).")
+            return
+        }
+        guard DriveManager.isVolumeMounted(for: app.coldAppPath) else {
+            reportError("Connect \(app.driveName) to move \(app.name)'s data.")
+            return
+        }
+
+        stateLock.lock()
+        if inFlight.contains(app.appFileName) {
+            stateLock.unlock()
+            return
+        }
+        inFlight.insert(app.appFileName)
+        stateLock.unlock()
+        clearCancelled(app.appFileName)
+
+        let iconPath = FileManager.default.fileExists(atPath: app.activeAppPath)
+            ? app.activeAppPath
+            : "\(stubsDir)/\(app.appFileName)"
+
+        upsertTransfer(ActiveTransfer(
+            id: app.appFileName,
+            title: "Scanning \(app.name) Data",
+            subtitle: "Checking for local app data on Mac SSD…",
+            detail: "",
+            progress: nil,
+            speedBytesPerSec: 0,
+            iconPath: iconPath,
+            isCancellable: true
+        ))
+
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateLock.lock()
+                self.inFlight.remove(app.appFileName)
+                self.stateLock.unlock()
+                self.removeTransfer(id: app.appFileName)
+                self.refreshDiskSpace()
+                self.refreshFoldersAsync()
+            }
+
+            let adopted = self.discoverAndAdoptNewDataDirs(
+                for: app,
+                transferKey: app.appFileName,
+                transferTitle: "Moving \(app.name) Data to \(app.driveName)",
+                iconPath: iconPath,
+                isCancellable: true
+            )
+
+            if !adopted.addedMappings.isEmpty {
+                DispatchQueue.main.async {
+                    if let idx = self.apps.firstIndex(where: { $0.appFileName == app.appFileName }) {
+                        self.apps[idx].dataDirs.append(contentsOf: adopted.addedMappings)
+                        self.apps[idx].stageDataDirs = true
+                        self.apps[idx].estimatedBytes += adopted.addedBytes
+                        self.saveConfig()
+                    }
+                }
+                self.log("Adopted \(adopted.addedMappings.count) new data folder(s) for \(app.name) (\(ByteCountFormatter.string(fromByteCount: adopted.addedBytes, countStyle: .file)))")
+            } else {
+                self.log("No new unlinked local data folders found for \(app.name)")
             }
         }
     }
@@ -911,8 +1286,12 @@ final class StageEngine: ObservableObject {
                 return
             }
 
-            // 2. Stage linked data dirs (streaming .aar preferred!)
+            // 2. Stage linked data dirs (streaming .aar preferred; sandboxed containers staged in-place!)
             var stagedSlugs: [String] = []
+            self.stateLock.lock()
+            let prevStagedSlugs = Set(self.persistedState.apps[app.appFileName]?.stagedDataSlugs ?? [])
+            self.stateLock.unlock()
+
             if app.stageDataDirs && !app.dataDirs.isEmpty {
                 for dd in app.dataDirs {
                     if self.isCancelled(app.appFileName) {
@@ -925,15 +1304,21 @@ final class StageEngine: ObservableObject {
                     let hasDir = FileManager.default.fileExists(atPath: dd.coldPath)
                     guard hasAAR || hasDir else { continue }
 
-                    let localDataPath = "\(self.dataStagingDir)/\(dd.slug)"
-                    let currentDest = try? FileManager.default.destinationOfSymbolicLink(atPath: dd.symlinkPath)
-                    if currentDest != localDataPath {
+                    if dd.stageInPlace {
+                        // Sandboxed container dir: extract directly in-place (never symlink out of container!)
+                        let alreadyStaged = prevStagedSlugs.contains(dd.slug) && self.isRealNonEmptyDirectory(dd.symlinkPath)
+                        if alreadyStaged {
+                            stagedSlugs.append(dd.slug)
+                            continue
+                        }
+                        let tmpInPlace = "\(dd.symlinkPath).appstage_stage_\(UUID().uuidString.prefix(6))"
+                        ArchiveTransfer.forceRemove(tmpInPlace)
                         let sub = "Loading \(dd.label)…"
                         let ok: Bool
                         if hasAAR {
                             ok = ArchiveTransfer.extractArchiveStreaming(
                                 aarPath: dataAAR,
-                                to: localDataPath,
+                                to: tmpInPlace,
                                 registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
                                 unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
                                 isCancelled: { self.isCancelled(app.appFileName) },
@@ -943,10 +1328,10 @@ final class StageEngine: ObservableObject {
                         } else {
                             ok = ArchiveTransfer.copyDirectory(
                                 from: dd.coldPath,
-                                to: localDataPath,
+                                to: tmpInPlace,
                                 deleteExtra: true,
                                 excludeCaches: self.excludeDisposableCaches,
-                                expectedTotalBytes: app.estimatedBytes,
+                                expectedTotalBytes: 0,
                                 registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
                                 unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
                                 isCancelled: { self.isCancelled(app.appFileName) },
@@ -956,7 +1341,7 @@ final class StageEngine: ObservableObject {
                         }
 
                         if !ok {
-                            ArchiveTransfer.forceRemove(localDataPath)
+                            ArchiveTransfer.forceRemove(tmpInPlace)
                             if self.isCancelled(app.appFileName) {
                                 ArchiveTransfer.forceRemove(stagingAppPath)
                                 self.setStatus(app.appFileName, .offloaded)
@@ -964,11 +1349,60 @@ final class StageEngine: ObservableObject {
                             }
                             continue
                         }
-                        if ArchiveTransfer.atomicSymlink(target: localDataPath, at: dd.symlinkPath) {
+                        if self.swapPreparedDirectory(tmpInPlace, into: dd.symlinkPath) {
                             stagedSlugs.append(dd.slug)
                         }
                     } else {
-                        stagedSlugs.append(dd.slug)
+                        let localDataPath = "\(self.dataStagingDir)/\(dd.slug)"
+                        let currentDest = try? FileManager.default.destinationOfSymbolicLink(atPath: dd.symlinkPath)
+                        // If a real non-symlink dir appeared at symlinkPath while offloaded, don't clobber it
+                        if currentDest == nil && self.isRealDirectory(dd.symlinkPath) {
+                            stagedSlugs.append(dd.slug)
+                            continue
+                        }
+                        if currentDest != localDataPath {
+                            let sub = "Loading \(dd.label)…"
+                            let ok: Bool
+                            if hasAAR {
+                                ok = ArchiveTransfer.extractArchiveStreaming(
+                                    aarPath: dataAAR,
+                                    to: localDataPath,
+                                    registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
+                                    unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
+                                    isCancelled: { self.isCancelled(app.appFileName) },
+                                    onProgress: makeProgressHandler(sub),
+                                    log: { self.log($0) }
+                                )
+                            } else {
+                                ok = ArchiveTransfer.copyDirectory(
+                                    from: dd.coldPath,
+                                    to: localDataPath,
+                                    deleteExtra: true,
+                                    excludeCaches: self.excludeDisposableCaches,
+                                    expectedTotalBytes: app.estimatedBytes,
+                                    registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
+                                    unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
+                                    isCancelled: { self.isCancelled(app.appFileName) },
+                                    onProgress: makeProgressHandler(sub),
+                                    log: { self.log($0) }
+                                )
+                            }
+
+                            if !ok {
+                                ArchiveTransfer.forceRemove(localDataPath)
+                                if self.isCancelled(app.appFileName) {
+                                    ArchiveTransfer.forceRemove(stagingAppPath)
+                                    self.setStatus(app.appFileName, .offloaded)
+                                    return
+                                }
+                                continue
+                            }
+                            if ArchiveTransfer.atomicSymlink(target: localDataPath, at: dd.symlinkPath) {
+                                stagedSlugs.append(dd.slug)
+                            }
+                        } else {
+                            stagedSlugs.append(dd.slug)
+                        }
                     }
                 }
             }
@@ -1044,10 +1478,17 @@ final class StageEngine: ObservableObject {
         if isAppRunning(app) { return }
 
         let appIsStub = isStubBundle(at: app.activeAppPath)
+        stateLock.lock()
+        let persistedSlugs = Set(persistedState.apps[app.appFileName]?.stagedDataSlugs ?? [])
+        stateLock.unlock()
+
         let hasStagedData = app.dataDirs.contains { dd in
+            if dd.stageInPlace {
+                return isRealNonEmptyDirectory(dd.symlinkPath) || persistedSlugs.contains(dd.slug)
+            }
             let localPath = "\(dataStagingDir)/\(dd.slug)"
             let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: dd.symlinkPath)
-            return dest == localPath || FileManager.default.fileExists(atPath: localPath)
+            return dest == localPath || FileManager.default.fileExists(atPath: localPath) || isRealDirectory(dd.symlinkPath)
         }
         if appIsStub && !hasStagedData {
             setStatus(app.appFileName, .offloaded)
@@ -1191,16 +1632,67 @@ final class StageEngine: ObservableObject {
                 }
             }
 
-            // 2. Pack staged data dirs as fast single-file .aar archives, flip symlinks back, free Mac SSD
+            // 2. Pack staged data dirs as fast single-file .aar archives, flip symlinks back (or empty in-place), free Mac SSD
             for dd in app.dataDirs {
+                let dataAAR = self.archivePath(for: dd.coldPath)
+
+                if dd.stageInPlace {
+                    if self.isRealNonEmptyDirectory(dd.symlinkPath) || persistedSlugs.contains(dd.slug) {
+                        self.setStatus(app.appFileName, .offloading(detail: "Saving \(dd.label)…"))
+                        if self.isRealDirectory(dd.symlinkPath) {
+                            let ok = ArchiveTransfer.packArchive(
+                                srcDir: dd.symlinkPath,
+                                to: dataAAR,
+                                compression: self.compressionMode,
+                                excludeCaches: self.excludeDisposableCaches,
+                                registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
+                                unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
+                                isCancelled: { self.isCancelled(app.appFileName) },
+                                onProgress: { upd in
+                                    self.upsertTransfer(ActiveTransfer(
+                                        id: app.appFileName,
+                                        title: "Freeing Space: \(app.name)",
+                                        subtitle: "Saving \(dd.label)…",
+                                        detail: upd.detailText,
+                                        progress: upd.fraction,
+                                        speedBytesPerSec: upd.speedBytesPerSec,
+                                        iconPath: iconPath,
+                                        isCancellable: false
+                                    ))
+                                },
+                                log: { self.log($0) }
+                            )
+                            guard ok else {
+                                self.log("ERROR: Failed packing \(dd.label) — keeping Mac SSD copy safe")
+                                self.setStatus(app.appFileName, .error(message: "Data save failed"))
+                                return
+                            }
+                            if fm.fileExists(atPath: dd.coldPath) {
+                                let existingItems = (try? fm.contentsOfDirectory(atPath: dd.coldPath)) ?? []
+                                if !existingItems.isEmpty {
+                                    ArchiveTransfer.forceRemove(dd.coldPath)
+                                }
+                            }
+                            try? fm.createDirectory(atPath: dd.coldPath, withIntermediateDirectories: true)
+                            _ = self.replaceDirectoryWithEmptyDir(at: dd.symlinkPath)
+                        }
+                    }
+                    continue
+                }
+
                 let localDataPath = "\(self.dataStagingDir)/\(dd.slug)"
                 let currentDest = try? fm.destinationOfSymbolicLink(atPath: dd.symlinkPath)
-                if currentDest == localDataPath || fm.fileExists(atPath: localDataPath) {
+                let replacedWithRealDir = (currentDest == nil && self.isRealDirectory(dd.symlinkPath))
+
+                if replacedWithRealDir || currentDest == localDataPath || fm.fileExists(atPath: localDataPath) {
                     self.setStatus(app.appFileName, .offloading(detail: "Saving \(dd.label)…"))
-                    let dataAAR = self.archivePath(for: dd.coldPath)
-                    if fm.fileExists(atPath: localDataPath) {
+                    let sourceToPack: String? = replacedWithRealDir
+                        ? dd.symlinkPath
+                        : (fm.fileExists(atPath: localDataPath) ? localDataPath : nil)
+
+                    if let srcDir = sourceToPack {
                         let ok = ArchiveTransfer.packArchive(
-                            srcDir: localDataPath,
+                            srcDir: srcDir,
                             to: dataAAR,
                             compression: self.compressionMode,
                             excludeCaches: self.excludeDisposableCaches,
@@ -1247,8 +1739,43 @@ final class StageEngine: ObservableObject {
                     if !fm.fileExists(atPath: dd.coldPath) {
                         try? fm.createDirectory(atPath: dd.coldPath, withIntermediateDirectories: true)
                     }
-                    if ArchiveTransfer.atomicSymlink(target: dd.coldPath, at: dd.symlinkPath) {
+                    if replacedWithRealDir {
+                        let backupData = "\(dd.symlinkPath).appstage_old"
+                        ArchiveTransfer.forceRemove(backupData)
+                        do {
+                            try fm.moveItem(atPath: dd.symlinkPath, toPath: backupData)
+                            if ArchiveTransfer.atomicSymlink(target: dd.coldPath, at: dd.symlinkPath) {
+                                ArchiveTransfer.forceRemove(backupData)
+                                ArchiveTransfer.forceRemove(localDataPath)
+                            } else {
+                                try? fm.moveItem(atPath: backupData, toPath: dd.symlinkPath)
+                            }
+                        } catch {
+                            self.log("Could not re-link \(dd.symlinkPath): \(error)")
+                        }
+                    } else if ArchiveTransfer.atomicSymlink(target: dd.coldPath, at: dd.symlinkPath) {
                         ArchiveTransfer.forceRemove(localDataPath)
+                    }
+                }
+            }
+
+            // 3. Auto-adopt any newly created app data folders on Mac SSD (e.g. from first launch or new caches/containers)
+            if !self.isAppRunning(app) {
+                let adopted = self.discoverAndAdoptNewDataDirs(
+                    for: app,
+                    transferKey: app.appFileName,
+                    transferTitle: "Freeing Space: \(app.name)",
+                    iconPath: iconPath,
+                    isCancellable: false
+                )
+                if !adopted.addedMappings.isEmpty {
+                    DispatchQueue.main.async {
+                        if let idx = self.apps.firstIndex(where: { $0.appFileName == app.appFileName }) {
+                            self.apps[idx].dataDirs.append(contentsOf: adopted.addedMappings)
+                            self.apps[idx].stageDataDirs = true
+                            self.apps[idx].estimatedBytes += adopted.addedBytes
+                            self.saveConfig()
+                        }
                     }
                 }
             }
@@ -1279,11 +1806,9 @@ final class StageEngine: ObservableObject {
         }
 
         // Refuse if currently running
-        for running in NSWorkspace.shared.runningApplications {
-            if running.bundleIdentifier == info.bundleIdentifier || running.bundleURL?.path == info.path {
-                reportError("Please quit \(info.name) before moving it to your external drive.")
-                return
-            }
+        if isInstalledAppRunning(info) {
+            reportError("Please quit \(info.name) before moving it to your external drive.")
+            return
         }
 
         stateLock.lock()
@@ -1292,6 +1817,9 @@ final class StageEngine: ObservableObject {
             return
         }
         inFlight.insert(key)
+        ignoredAutoOffloadApps.remove(info.appFileName)
+        pendingAutoOffloadApps.remove(info.appFileName)
+        baselineApplications.insert(info.appFileName)
         stateLock.unlock()
         clearCancelled(key)
 
@@ -1348,77 +1876,14 @@ final class StageEngine: ObservableObject {
                 log: { self.log($0) }
             )
             guard ok else {
+                unlink(appAAR)
                 if !self.isCancelled(key) {
                     self.reportError("Could not pack \(info.name) to \(driveName).")
                 }
                 return
             }
 
-            // 2. Optionally pack detected AppSupport data dirs
-            var mappedDataDirs: [DataDirMapping] = []
-            var totalBytes = info.sizeBytes
-            if includeDataDirs {
-                let coldSupportRoot = "\(drivePath)/AppSupport"
-                try? fm.createDirectory(atPath: coldSupportRoot, withIntermediateDirectories: true)
-                for srcData in info.detectedDataPaths {
-                    if self.isCancelled(key) {
-                        unlink(appAAR)
-                        return
-                    }
-                    let baseName = (srcData as NSString).lastPathComponent
-                    let slug = "\(info.name.lowercased().replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression))-\(baseName.lowercased().replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression))"
-                    let coldDataPath = "\(coldSupportRoot)/\(baseName)"
-                    let dataAAR = self.archivePath(for: coldDataPath)
-                    let dataSize = ArchiveTransfer.allocatedBytes(at: srcData)
-                    let dataOK = ArchiveTransfer.packArchive(
-                        srcDir: srcData,
-                        to: dataAAR,
-                        compression: self.compressionMode,
-                        excludeCaches: self.excludeDisposableCaches,
-                        expectedSourceBytes: dataSize,
-                        registerProcess: { self.registerProcess($0, forKey: key) },
-                        unregisterProcess: { self.unregisterProcess(forKey: key) },
-                        isCancelled: { self.isCancelled(key) },
-                        onProgress: { upd in
-                            self.upsertTransfer(ActiveTransfer(
-                                id: key,
-                                title: "Moving \(info.name) to \(driveName)",
-                                subtitle: "Packing app data…",
-                                detail: upd.detailText,
-                                progress: upd.fraction,
-                                speedBytesPerSec: upd.speedBytesPerSec,
-                                iconPath: info.path,
-                                isCancellable: true
-                            ))
-                        },
-                        log: { self.log($0) }
-                    )
-                    if dataOK {
-                        try? fm.createDirectory(atPath: coldDataPath, withIntermediateDirectories: true)
-                        let backupData = "\(srcData).appstage_old"
-                        ArchiveTransfer.forceRemove(backupData)
-                        do {
-                            try fm.moveItem(atPath: srcData, toPath: backupData)
-                            if ArchiveTransfer.atomicSymlink(target: coldDataPath, at: srcData) {
-                                ArchiveTransfer.forceRemove(backupData)
-                                totalBytes += dataSize
-                                mappedDataDirs.append(DataDirMapping(
-                                    slug: slug,
-                                    label: "\(info.name) data",
-                                    symlinkPath: srcData,
-                                    coldPath: coldDataPath
-                                ))
-                            } else {
-                                try? fm.moveItem(atPath: backupData, toPath: srcData)
-                            }
-                        } catch {
-                            self.log("Skipped data dir \(srcData): \(error)")
-                        }
-                    }
-                }
-            }
-
-            // 3. Build native Swift stub bundle & swap into /Applications
+            // 2. Build native Swift stub bundle BEFORE touching any local Mac files
             let masterStub = "\(self.stubsDir)/\(info.appFileName)"
             guard ArchiveTransfer.buildStubBundle(
                 fromRealApp: info.path,
@@ -1433,6 +1898,109 @@ final class StageEngine: ObservableObject {
                 return
             }
 
+            // 3. Pack all detected app data dirs to .aar FIRST (canonical inode dedupe; never mutates local SSD until swap succeeds)
+            struct PackedDataCandidate {
+                let detected: DetectedAppDataDir
+                let canonicalPath: String
+                let slug: String
+                let coldDataPath: String
+                let dataAAR: String
+                let dataSize: Int64
+            }
+            var packedCandidates: [PackedDataCandidate] = []
+
+            func cleanupPackedArchives() {
+                unlink(appAAR)
+                for p in packedCandidates {
+                    unlink(p.dataAAR)
+                }
+            }
+
+            if includeDataDirs {
+                // Re-discover fresh right before packing so any data created since last scan is caught too
+                let freshInfo = DriveManager.inspectMovableMacApp(
+                    at: info.path,
+                    managedFileNames: Set(self.apps.map(\.appFileName)),
+                    existingManagedDataPaths: self.allManagedDataPaths(),
+                    computeSizes: true
+                )
+                let candidates = freshInfo?.detectedDataDirs ?? info.detectedDataDirs
+
+                var usedSlugs = Set(self.apps.flatMap { $0.dataDirs.map { $0.slug.lowercased() } })
+                var usedColdLower = Set(self.apps.flatMap { $0.dataDirs.map { $0.coldPath.lowercased() } })
+                var seenIdentities = Set<DriveManager.FileIdentity>()
+
+                for detected in candidates {
+                    if self.isCancelled(key) {
+                        cleanupPackedArchives()
+                        return
+                    }
+                    // Defense in depth: re-verify real non-symlink dir + unique inode right before packing
+                    guard let real = DriveManager.canonicalRealDirectory(at: detected.path) else { continue }
+                    if seenIdentities.contains(real.identity) { continue }
+                    seenIdentities.insert(real.identity)
+
+                    let srcData = real.canonicalPath
+                    let baseName = (srcData as NSString).lastPathComponent
+                    let slug = self.uniqueDataSlug(
+                        appName: info.name,
+                        category: detected.category,
+                        baseName: baseName,
+                        usedSlugs: &usedSlugs
+                    )
+                    let coldDataPath = self.uniqueColdDataPath(
+                        drivePath: drivePath,
+                        preferredSubfolder: detected.coldSubfolder,
+                        slug: slug,
+                        usedColdLower: &usedColdLower
+                    )
+                    let dataAAR = self.archivePath(for: coldDataPath)
+                    let dataSize = detected.sizeBytes > 0 ? detected.sizeBytes : ArchiveTransfer.allocatedBytes(at: srcData)
+
+                    let dataOK = ArchiveTransfer.packArchive(
+                        srcDir: srcData,
+                        to: dataAAR,
+                        compression: self.compressionMode,
+                        excludeCaches: self.excludeDisposableCaches,
+                        expectedSourceBytes: dataSize,
+                        registerProcess: { self.registerProcess($0, forKey: key) },
+                        unregisterProcess: { self.unregisterProcess(forKey: key) },
+                        isCancelled: { self.isCancelled(key) },
+                        onProgress: { upd in
+                            self.upsertTransfer(ActiveTransfer(
+                                id: key,
+                                title: "Moving \(info.name) to \(driveName)",
+                                subtitle: "Packing \(detected.label)…",
+                                detail: upd.detailText,
+                                progress: upd.fraction,
+                                speedBytesPerSec: upd.speedBytesPerSec,
+                                iconPath: info.path,
+                                isCancellable: true
+                            ))
+                        },
+                        log: { self.log($0) }
+                    )
+                    if self.isCancelled(key) {
+                        unlink(dataAAR)
+                        cleanupPackedArchives()
+                        return
+                    }
+                    if dataOK {
+                        packedCandidates.append(PackedDataCandidate(
+                            detected: detected,
+                            canonicalPath: srcData,
+                            slug: slug,
+                            coldDataPath: coldDataPath,
+                            dataAAR: dataAAR,
+                            dataSize: dataSize
+                        ))
+                    } else {
+                        unlink(dataAAR)
+                    }
+                }
+            }
+
+            // 4. Swap stub into /Applications (if this fails, Mac data dirs remain 100% untouched!)
             let tmpStub = "/Applications/.\(info.appFileName).stub_tmp"
             let oldReal = "/Applications/.\(info.appFileName).old_nvme"
             ArchiveTransfer.forceRemove(tmpStub)
@@ -1449,8 +2017,48 @@ final class StageEngine: ObservableObject {
                     try? fm.moveItem(atPath: oldReal, toPath: info.path)
                 }
                 ArchiveTransfer.forceRemove(tmpStub)
+                cleanupPackedArchives()
                 self.reportError("Could not replace \(info.appFileName) in /Applications: \(error.localizedDescription)")
                 return
+            }
+
+            // 5. Finalize packed data dirs on Mac SSD (symlink regular dirs; empty sandboxed container dirs in-place)
+            var mappedDataDirs: [DataDirMapping] = []
+            var totalBytes = info.sizeBytes
+            for p in packedCandidates {
+                try? fm.createDirectory(atPath: p.coldDataPath, withIntermediateDirectories: true)
+                let finalized: Bool
+                if p.detected.stageInPlace {
+                    finalized = self.replaceDirectoryWithEmptyDir(at: p.canonicalPath)
+                } else {
+                    let backupData = "\(p.canonicalPath).appstage_old"
+                    ArchiveTransfer.forceRemove(backupData)
+                    do {
+                        try fm.moveItem(atPath: p.canonicalPath, toPath: backupData)
+                        if ArchiveTransfer.atomicSymlink(target: p.coldDataPath, at: p.canonicalPath) {
+                            ArchiveTransfer.forceRemove(backupData)
+                            finalized = true
+                        } else {
+                            try? fm.moveItem(atPath: backupData, toPath: p.canonicalPath)
+                            finalized = false
+                        }
+                    } catch {
+                        self.log("Skipped data dir \(p.canonicalPath): \(error)")
+                        finalized = false
+                    }
+                }
+                if finalized {
+                    totalBytes += p.dataSize
+                    mappedDataDirs.append(DataDirMapping(
+                        slug: p.slug,
+                        label: p.detected.label,
+                        symlinkPath: p.canonicalPath,
+                        coldPath: p.coldDataPath,
+                        stageInPlace: p.detected.stageInPlace
+                    ))
+                } else {
+                    unlink(p.dataAAR)
+                }
             }
 
             let managed = ManagedApp(
@@ -1474,7 +2082,7 @@ final class StageEngine: ObservableObject {
                 self.statuses[managed.appFileName] = .offloaded
                 self.saveConfig()
             }
-            self.log("Moved \(info.name) (\(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))) to \(driveName)")
+            self.log("Moved \(info.name) (\(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)), \(mappedDataDirs.count) data dir(s)) to \(driveName)")
         }
     }
 
@@ -1496,6 +2104,10 @@ final class StageEngine: ObservableObject {
             return
         }
         inFlight.insert(app.appFileName)
+        // Mark restored app as user-chosen to stay on Mac so auto-offload never immediately moves it back
+        baselineApplications.insert(app.appFileName)
+        ignoredAutoOffloadApps.insert(app.appFileName)
+        pendingAutoOffloadApps.remove(app.appFileName)
         stateLock.unlock()
         clearCancelled(app.appFileName)
 
@@ -1600,13 +2212,20 @@ final class StageEngine: ObservableObject {
                 }
             }
 
-            // 2. Restore any symlinked data dirs back to real local folders
+            // 2. Restore any symlinked or in-place data dirs back to real local folders
             for dd in app.dataDirs {
+                if dd.stageInPlace && self.isRealNonEmptyDirectory(dd.symlinkPath) {
+                    // Already populated locally inside sandbox container
+                    unlink(self.archivePath(for: dd.coldPath))
+                    ArchiveTransfer.forceRemove(dd.coldPath)
+                    continue
+                }
+
                 let localStage = "\(self.dataStagingDir)/\(dd.slug)"
                 let tmpData = "\(dd.symlinkPath).appstage_restore_tmp"
                 ArchiveTransfer.forceRemove(tmpData)
 
-                if fm.fileExists(atPath: localStage) {
+                if !dd.stageInPlace && fm.fileExists(atPath: localStage) {
                     try? fm.moveItem(atPath: localStage, toPath: tmpData)
                 } else if fm.fileExists(atPath: self.archivePath(for: dd.coldPath)) {
                     _ = ArchiveTransfer.extractArchiveStreaming(
@@ -1645,10 +2264,10 @@ final class StageEngine: ObservableObject {
                 }
 
                 if fm.fileExists(atPath: tmpData) {
-                    unlink(dd.symlinkPath)
-                    try? fm.moveItem(atPath: tmpData, toPath: dd.symlinkPath)
-                    unlink(self.archivePath(for: dd.coldPath))
-                    ArchiveTransfer.forceRemove(dd.coldPath)
+                    if self.swapPreparedDirectory(tmpData, into: dd.symlinkPath) {
+                        unlink(self.archivePath(for: dd.coldPath))
+                        ArchiveTransfer.forceRemove(dd.coldPath)
+                    }
                 }
             }
 
@@ -2349,13 +2968,9 @@ final class StageEngine: ObservableObject {
                 return
             }
 
-            // 2. Transfer any linked data dirs
+            // 2. Transfer any linked data dirs (preserving relative cold layout to avoid cross-category collisions)
             var newDataDirs: [DataDirMapping] = []
             var oldDataCleanups: [String] = []
-            let newSupportRoot = "\(targetDrivePath)/AppSupport"
-            if !app.dataDirs.isEmpty {
-                try? fm.createDirectory(atPath: newSupportRoot, withIntermediateDirectories: true)
-            }
 
             for dd in app.dataDirs {
                 if self.isCancelled(app.appFileName) {
@@ -2363,8 +2978,16 @@ final class StageEngine: ObservableObject {
                     self.setStatus(app.appFileName, .offloaded)
                     return
                 }
-                let baseName = (dd.coldPath as NSString).lastPathComponent
-                let newColdData = "\(newSupportRoot)/\(baseName)"
+                let srcRootPrefix = DriveManager.volumeRoot(for: dd.coldPath) + "/"
+                let relSubpath: String
+                if dd.coldPath.hasPrefix(srcRootPrefix) {
+                    relSubpath = String(dd.coldPath.dropFirst(srcRootPrefix.count))
+                } else {
+                    relSubpath = "AppSupport/\((dd.coldPath as NSString).lastPathComponent)"
+                }
+                let newColdData = "\(targetDrivePath)/\(relSubpath)"
+                let newColdParent = (newColdData as NSString).deletingLastPathComponent
+                try? fm.createDirectory(atPath: newColdParent, withIntermediateDirectories: true)
                 let oldDataAAR = self.archivePath(for: dd.coldPath)
                 let newDataAAR = self.archivePath(for: newColdData)
 
@@ -2409,7 +3032,9 @@ final class StageEngine: ObservableObject {
                 }
 
                 try? fm.createDirectory(atPath: newColdData, withIntermediateDirectories: true)
-                _ = ArchiveTransfer.atomicSymlink(target: newColdData, at: dd.symlinkPath)
+                if !dd.stageInPlace {
+                    _ = ArchiveTransfer.atomicSymlink(target: newColdData, at: dd.symlinkPath)
+                }
                 oldDataCleanups.append(oldDataAAR)
                 oldDataCleanups.append(dd.coldPath)
 
@@ -2847,6 +3472,7 @@ final class StageEngine: ObservableObject {
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 self.reconcileStagedFiles()
+                self.processPendingAutoOffloads()
             }
         }
 
@@ -2857,10 +3483,11 @@ final class StageEngine: ObservableObject {
         ) { [weak self] _ in
             self?.log("External drive connected — refreshing drives & reconciling")
             self?.refreshAllAsync()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
                 self?.refreshDiskSpace()
                 self?.reconcileAll()
                 self?.reconcileStagedFiles()
+                self?.processPendingAutoOffloads()
             }
         }
 
@@ -2871,6 +3498,312 @@ final class StageEngine: ObservableObject {
         ) { [weak self] _ in
             self?.log("External drive ejected — refreshing drives")
             self?.refreshAllAsync()
+        }
+    }
+
+    // MARK: - Live /Applications Watcher & Auto-Offload New Apps
+
+    private func isInstalledAppRunning(_ info: InstalledAppInfo) -> Bool {
+        for running in NSWorkspace.shared.runningApplications {
+            if running.executableURL?.lastPathComponent == "AppStageStub" { continue }
+            if !info.bundleIdentifier.hasPrefix("com.unknown."),
+               running.bundleIdentifier == info.bundleIdentifier {
+                return true
+            }
+            if running.bundleURL?.path == info.path {
+                return true
+            }
+        }
+        return pgrepMatches("^\(NSRegularExpression.escapedPattern(for: info.path))/Contents/")
+    }
+
+    private func currentApplicationsSnapshot() -> Set<String> {
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: "/Applications")) ?? []
+        return Set(entries.filter { $0.hasSuffix(".app") && !$0.hasPrefix(".") })
+    }
+
+    private func startApplicationsWatcher() {
+        stopApplicationsWatcher()
+        let initial = currentApplicationsSnapshot()
+        stateLock.lock()
+        baselineApplications = initial
+        stateLock.unlock()
+
+        let fd = Darwin.open("/Applications", O_EVTONLY)
+        guard fd >= 0 else {
+            log("Could not open /Applications for live watching (errno \(errno))")
+            return
+        }
+        applicationsWatcherFD = fd
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .extend, .link],
+            queue: scanQueue
+        )
+        source.setEventHandler { [weak self] in
+            self?.scheduleApplicationsChangeCheck()
+        }
+        source.setCancelHandler { [weak self] in
+            if let fdToClose = self?.applicationsWatcherFD, fdToClose >= 0 {
+                Darwin.close(fdToClose)
+                self?.applicationsWatcherFD = -1
+            }
+        }
+        applicationsWatcher = source
+        source.resume()
+        log("Live /Applications watcher active (\(initial.count) apps indexed)")
+    }
+
+    private func stopApplicationsWatcher() {
+        applicationsDebounceWorkItem?.cancel()
+        applicationsDebounceWorkItem = nil
+        if let watcher = applicationsWatcher {
+            watcher.cancel()
+            applicationsWatcher = nil
+        } else if applicationsWatcherFD >= 0 {
+            Darwin.close(applicationsWatcherFD)
+            applicationsWatcherFD = -1
+        }
+    }
+
+    private func scheduleApplicationsChangeCheck() {
+        applicationsDebounceWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.handleApplicationsDirectoryChanged()
+        }
+        applicationsDebounceWorkItem = item
+        scanQueue.asyncAfter(deadline: .now() + 1.2, execute: item)
+    }
+
+    private func handleApplicationsDirectoryChanged() {
+        let currentAll = currentApplicationsSnapshot()
+        let managedNames = Set(apps.map(\.appFileName))
+
+        stateLock.lock()
+        let activeInFlight = inFlight
+        let prevBaseline = baselineApplications
+        let prevObserved = lastObservedMovableApps
+        let ignored = ignoredAutoOffloadApps
+        let verifying = verifyingAutoOffloadApps
+        // Drop uninstalled apps from baseline & pending sets so re-installing them counts as new
+        baselineApplications = baselineApplications.intersection(currentAll)
+        pendingAutoOffloadApps = pendingAutoOffloadApps.intersection(currentAll)
+        stateLock.unlock()
+
+        // Filter current unmanaged, non-stub, real third-party .app entries quickly (no `du` yet)
+        var currentMovableNames = Set<String>()
+        for entry in currentAll {
+            if entry == "AppStage.app" || entry == "Safari.app" { continue }
+            if managedNames.contains(entry) { continue }
+            if activeInFlight.contains(entry) || activeInFlight.contains("newapp:\(entry)") { continue }
+            let full = "/Applications/\(entry)"
+            guard isRealDirectory(full) else { continue }
+            if isStubBundle(at: full) { continue }
+            if let info = NSDictionary(contentsOfFile: "\(full)/Contents/Info.plist"),
+               let bid = info["CFBundleIdentifier"] as? String,
+               bid.hasPrefix("com.apple.") && bid != "com.apple.dt.Xcode" {
+                continue
+            }
+            currentMovableNames.insert(entry)
+        }
+
+        // Refresh UI live whenever the unmanaged apps list changed (ignores AppStage's own stub swaps!)
+        if currentMovableNames != prevObserved {
+            scanMovableAppsAsync()
+        }
+
+        guard autoOffloadNewApps else {
+            stateLock.lock()
+            baselineApplications.formUnion(currentAll)
+            stateLock.unlock()
+            return
+        }
+
+        let newlyAppeared = currentMovableNames
+            .subtracting(prevBaseline)
+            .subtracting(managedNames)
+            .subtracting(ignored)
+            .subtracting(verifying)
+
+        for entry in newlyAppeared.sorted() {
+            // Never surprise-offload Xcode in the background (still movable manually in the UI)
+            if entry == "Xcode.app" {
+                stateLock.lock()
+                baselineApplications.insert(entry)
+                stateLock.unlock()
+                continue
+            }
+            stateLock.lock()
+            verifyingAutoOffloadApps.insert(entry)
+            stateLock.unlock()
+            log("Detected newly installed app in /Applications: \(entry) — waiting for install to settle…")
+            verifyAndAutoOffloadNewApp(appFileName: entry, attempt: 0, lastSize: -1, lastMTime: 0)
+        }
+    }
+
+    private func bundleModificationStamp(at appPath: String) -> TimeInterval {
+        let fm = FileManager.default
+        let paths = [appPath, "\(appPath)/Contents", "\(appPath)/Contents/Info.plist", "\(appPath)/Contents/MacOS"]
+        var latest: TimeInterval = 0
+        for p in paths {
+            if let d = (try? fm.attributesOfItem(atPath: p)[.modificationDate]) as? Date {
+                latest = max(latest, d.timeIntervalSince1970)
+            }
+        }
+        return latest
+    }
+
+    private func verifyAndAutoOffloadNewApp(
+        appFileName: String,
+        attempt: Int,
+        lastSize: Int64,
+        lastMTime: TimeInterval
+    ) {
+        let delay: TimeInterval = (attempt == 0) ? 3.5 : 4.0
+        scanQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+
+            func finishTracking(addToBaseline: Bool = true) {
+                self.stateLock.lock()
+                self.verifyingAutoOffloadApps.remove(appFileName)
+                if addToBaseline {
+                    self.baselineApplications.insert(appFileName)
+                }
+                self.stateLock.unlock()
+            }
+
+            guard self.autoOffloadNewApps else {
+                finishTracking(addToBaseline: true)
+                return
+            }
+
+            let fullPath = "/Applications/\(appFileName)"
+            let fm = FileManager.default
+            let managedNames = Set(self.apps.map(\.appFileName))
+            guard !managedNames.contains(appFileName),
+                  self.isRealDirectory(fullPath),
+                  !self.isStubBundle(at: fullPath) else {
+                finishTracking(addToBaseline: false)
+                return
+            }
+
+            // Ensure Info.plist + main executable exist before considering install complete
+            let plistPath = "\(fullPath)/Contents/Info.plist"
+            let infoDict = NSDictionary(contentsOfFile: plistPath)
+            let execName = infoDict?["CFBundleExecutable"] as? String
+            let execReady: Bool = {
+                guard let infoDict else { return false }
+                if (infoDict["AppStageStub"] as? Bool) == true { return false }
+                if let execName, !execName.isEmpty {
+                    return fm.fileExists(atPath: "\(fullPath)/Contents/MacOS/\(execName)")
+                }
+                return true
+            }()
+
+            let curSize = execReady ? ArchiveTransfer.allocatedBytes(at: fullPath) : 0
+            let curMTime = self.bundleModificationStamp(at: fullPath)
+
+            let isStable = execReady && curSize > 0 && curSize == lastSize && curMTime == lastMTime
+            if !isStable {
+                if attempt < 15 {
+                    self.verifyAndAutoOffloadNewApp(
+                        appFileName: appFileName,
+                        attempt: attempt + 1,
+                        lastSize: curSize,
+                        lastMTime: curMTime
+                    )
+                } else {
+                    self.log("Skipped auto-offload for \(appFileName): bundle did not settle in time")
+                    finishTracking(addToBaseline: true)
+                }
+                return
+            }
+
+            finishTracking(addToBaseline: true)
+
+            // Skip root-owned bundles we cannot replace without admin privileges
+            guard fm.isWritableFile(atPath: fullPath), fm.isWritableFile(atPath: "/Applications") else {
+                self.log("Skipped auto-offload for \(appFileName): bundle requires admin permissions")
+                return
+            }
+
+            guard let appInfo = DriveManager.inspectMovableMacApp(
+                at: fullPath,
+                managedFileNames: managedNames,
+                existingManagedDataPaths: self.allManagedDataPaths(),
+                computeSizes: true
+            ) else {
+                return
+            }
+
+            if self.isInstalledAppRunning(appInfo) {
+                self.stateLock.lock()
+                self.pendingAutoOffloadApps.insert(appFileName)
+                self.stateLock.unlock()
+                self.log("\(appInfo.name) is currently running — queued to auto-offload once closed")
+                return
+            }
+
+            guard let drive = self.selectedDrive else {
+                self.stateLock.lock()
+                self.pendingAutoOffloadApps.insert(appFileName)
+                self.stateLock.unlock()
+                self.log("Holding auto-offload for \(appInfo.name) until an external drive is connected")
+                return
+            }
+
+            let minHeadroom: Int64 = 512 * 1024 * 1024
+            guard drive.freeBytes >= appInfo.totalBytes + minHeadroom else {
+                self.log("Skipped auto-offload for \(appInfo.name): \(drive.name) needs more free space")
+                return
+            }
+
+            self.log("Auto-offloading newly installed app \(appInfo.name) (\(ByteCountFormatter.string(fromByteCount: appInfo.totalBytes, countStyle: .file))) to \(drive.name)")
+            self.moveNewAppToDrive(appInfo, toDrive: drive.mountPath, includeDataDirs: true)
+        }
+    }
+
+    func processPendingAutoOffloads() {
+        guard autoOffloadNewApps else { return }
+        stateLock.lock()
+        let pending = Array(pendingAutoOffloadApps)
+        stateLock.unlock()
+        guard !pending.isEmpty else { return }
+
+        scanQueue.async { [weak self] in
+            guard let self, self.autoOffloadNewApps else { return }
+            guard let drive = self.selectedDrive else { return }
+            let managedNames = Set(self.apps.map(\.appFileName))
+            let minHeadroom: Int64 = 512 * 1024 * 1024
+
+            for appFileName in pending {
+                let fullPath = "/Applications/\(appFileName)"
+                guard !managedNames.contains(appFileName),
+                      self.isRealDirectory(fullPath),
+                      !self.isStubBundle(at: fullPath) else {
+                    self.stateLock.lock()
+                    self.pendingAutoOffloadApps.remove(appFileName)
+                    self.stateLock.unlock()
+                    continue
+                }
+                guard let appInfo = DriveManager.inspectMovableMacApp(
+                    at: fullPath,
+                    managedFileNames: managedNames,
+                    existingManagedDataPaths: self.allManagedDataPaths(),
+                    computeSizes: true
+                ) else { continue }
+
+                if self.isInstalledAppRunning(appInfo) { continue }
+                guard drive.freeBytes >= appInfo.totalBytes + minHeadroom else { continue }
+
+                self.stateLock.lock()
+                self.pendingAutoOffloadApps.remove(appFileName)
+                self.stateLock.unlock()
+
+                self.log("Auto-offloading queued app \(appInfo.name) to \(drive.name)")
+                self.moveNewAppToDrive(appInfo, toDrive: drive.mountPath, includeDataDirs: true)
+            }
         }
     }
 
