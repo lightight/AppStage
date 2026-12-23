@@ -10,8 +10,10 @@ final class StageEngine: ObservableObject {
     @Published var externalDrives: [ExternalDrive] = []
     @Published var selectedDrivePath: String = ""
     @Published var apps: [ManagedApp] = []
+    @Published var cliApps: [ManagedCLIApp] = []
     @Published var installedMacApps: [InstalledAppInfo] = []
     @Published var statuses: [String: AppLiveStatus] = [:]
+    @Published var cliStatuses: [String: AppLiveStatus] = [:]
     @Published var presetFolders: [PresetFolderSnapshot] = []
     @Published var managedFolders: [ManagedFolder] = []
     @Published var stagedFiles: [StagedFileRecord] = []
@@ -24,12 +26,14 @@ final class StageEngine: ObservableObject {
 
     // Settings
     @Published var defaultGraceSeconds: Int = 5
+    @Published var cliGraceSeconds: Int = 60
     @Published var placementPolicy: DrivePlacementPolicy = .defaultDrive
     @Published var disabledDrivePaths: Set<String> = []
     @Published var knownDrives: [SavedDriveRecord] = []
     @Published var compressionMode: CompressionMode = .balanced
     @Published var excludeDisposableCaches: Bool = true
     @Published var autoOffloadNewApps: Bool = false
+    @Published var autoStageCLITools: Bool = true
     @Published var launchAtLogin: Bool = false
 
     // Paths
@@ -37,6 +41,7 @@ final class StageEngine: ObservableObject {
     let stubsDir: String
     let dataStagingDir: String
     let filesStagingDir: String
+    let cliStagingDir: String
     let configPath: String
     let statePath: String
     let socketPath: String
@@ -44,6 +49,22 @@ final class StageEngine: ObservableObject {
     let launchAgentPath: String
 
     // Internal synchronization
+    private struct SyncWaiter {
+        let onProgress: (String) -> Void
+        let onComplete: (Bool, [String: Any]) -> Void
+    }
+
+    private struct FileFingerprint: Codable, Equatable {
+        var size: Int64
+        var mtime: TimeInterval
+    }
+
+    private struct DirectoryFingerprint: Codable, Equatable {
+        var rootMTime: TimeInterval
+        var entryCount: Int
+        var childMTimes: [String: TimeInterval]
+    }
+
     private var persistedState = AppStagePersistedState()
     private var configuredFolders: [ManagedFolder] = []
     private var ignoredAutoOffloadApps = Set<String>()
@@ -54,17 +75,30 @@ final class StageEngine: ObservableObject {
     private var applicationsWatcherFD: Int32 = -1
     private var applicationsWatcher: DispatchSourceFileSystemObject?
     private var applicationsDebounceWorkItem: DispatchWorkItem?
+    private var binWatcherFD: Int32 = -1
+    private var binWatcher: DispatchSourceFileSystemObject?
+    private var binDebounceWorkItem: DispatchWorkItem?
     private var inFlight = Set<String>()
+    private var offloadingKeys = Set<String>()
+    private var syncWaiters: [String: [SyncWaiter]] = [:]
+    private var leasedAppPIDs: [String: Set<Int32>] = [:]
+    private var leasedCLIPIDs: [String: Set<Int32>] = [:]
     private var pendingLaunchURLs: [String: [String]] = [:]
+    private var pendingLaunchArgs: [String: [String]] = [:]
     private var activeProcesses: [String: Process] = [:]
     private var cancelledKeys = Set<String>()
     private var graceTimers: [String: DispatchSourceTimer] = [:]
+    private var cliGraceTimers: [String: DispatchSourceTimer] = [:]
     private let workQueue = DispatchQueue(label: "com.appstage.app.work", qos: .userInitiated, attributes: .concurrent)
+    private let socketClientQueue = DispatchQueue(label: "com.appstage.app.socket", qos: .userInitiated, attributes: .concurrent)
+    private let cliScanQueue = DispatchQueue(label: "com.appstage.app.cliscan", qos: .userInitiated)
+    private let stubUpgradeQueue = DispatchQueue(label: "com.appstage.app.stubupgrade", qos: .background)
     private let scanQueue = DispatchQueue(label: "com.appstage.app.scan", qos: .utility)
     private let sizeScanQueue = DispatchQueue(label: "com.appstage.app.sizescan", qos: .background, attributes: .concurrent)
     private var sizeScanGeneration: Int = 0
     private let stateLock = NSLock()
     private var reconcileTimer: Timer?
+    private var cliReconcileTimer: Timer?
     private var serverSocketFD: Int32 = -1
 
     private init() {
@@ -73,6 +107,7 @@ final class StageEngine: ObservableObject {
         stubsDir = "\(supportDir)/Stubs"
         dataStagingDir = "\(supportDir)/Data"
         filesStagingDir = "\(supportDir)/Files"
+        cliStagingDir = "\(supportDir)/CLI"
         configPath = "\(supportDir)/config.json"
         statePath = "\(supportDir)/state.json"
         socketPath = "\(supportDir)/appstage.sock"
@@ -83,6 +118,7 @@ final class StageEngine: ObservableObject {
         try? FileManager.default.createDirectory(atPath: stubsDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(atPath: dataStagingDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(atPath: filesStagingDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: cliStagingDir, withIntermediateDirectories: true)
     }
 
     // MARK: - Computed Metrics (Multi-Drive Pool)
@@ -227,31 +263,43 @@ final class StageEngine: ObservableObject {
     // MARK: - Lifecycle
 
     func start() {
-        log("AppStage 2.0.4 starting...")
+        log("AppStage 2.1.0 starting...")
         loadConfig()
         loadState()
         launchAtLogin = FileManager.default.fileExists(atPath: launchAgentPath)
         refreshAllAsync()
         syncInitialStatuses()
-        upgradeLegacyStubsAsync()
+        refreshAndSyncCLIToolsAsync()
         startUnixSocketServer()
         registerWorkspaceObservers()
         startApplicationsWatcher()
+        startLocalBinWatcher()
+
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.upgradeLegacyStubsAsync()
+        }
 
         reconcileTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
             self?.reconcileAll()
             self?.reconcileStagedFiles()
         }
 
+        cliReconcileTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+            self?.reconcileStagedCLIs()
+        }
+
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
             self?.reconcileAll()
             self?.reconcileStagedFiles()
+            self?.reconcileStagedCLIs()
         }
     }
 
     func stop() {
         reconcileTimer?.invalidate()
+        cliReconcileTimer?.invalidate()
         stopApplicationsWatcher()
+        stopLocalBinWatcher()
         if serverSocketFD >= 0 {
             close(serverSocketFD)
             serverSocketFD = -1
@@ -295,19 +343,22 @@ final class StageEngine: ObservableObject {
             return
         }
         self.apps = cfg.apps
+        self.cliApps = cfg.cliApps
         self.configuredFolders = cfg.managedFolders
         self.defaultGraceSeconds = cfg.defaultGraceSeconds
+        self.cliGraceSeconds = cfg.cliGraceSeconds
         self.placementPolicy = cfg.placementPolicy
         self.disabledDrivePaths = Set(cfg.disabledDrivePaths)
         self.knownDrives = cfg.knownDrives
         self.compressionMode = cfg.compressionMode
         self.excludeDisposableCaches = cfg.excludeDisposableCaches
         self.autoOffloadNewApps = cfg.autoOffloadNewApps
+        self.autoStageCLITools = cfg.autoStageCLITools
         self.ignoredAutoOffloadApps = Set(cfg.ignoredAutoOffloadApps)
         if let dp = cfg.defaultDrivePath, !dp.isEmpty {
             self.selectedDrivePath = dp
         }
-        log("Loaded \(cfg.apps.count) managed apps, \(cfg.managedFolders.count) saved folders")
+        log("Loaded \(cfg.apps.count) managed apps, \(cfg.cliApps.count) CLI tools, \(cfg.managedFolders.count) saved folders")
     }
 
     func saveConfig() {
@@ -316,8 +367,9 @@ final class StageEngine: ObservableObject {
         stateLock.unlock()
 
         let cfg = AppStageConfig(
-            version: 3,
+            version: 4,
             defaultGraceSeconds: defaultGraceSeconds,
+            cliGraceSeconds: cliGraceSeconds,
             defaultDrivePath: selectedDrivePath.isEmpty ? nil : selectedDrivePath,
             placementPolicy: placementPolicy,
             disabledDrivePaths: Array(disabledDrivePaths).sorted(),
@@ -325,14 +377,33 @@ final class StageEngine: ObservableObject {
             compressionMode: compressionMode,
             excludeDisposableCaches: excludeDisposableCaches,
             autoOffloadNewApps: autoOffloadNewApps,
+            autoStageCLITools: autoStageCLITools,
             ignoredAutoOffloadApps: ignoredSnapshot,
             apps: apps,
+            cliApps: cliApps,
             managedFolders: configuredFolders
         )
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? enc.encode(cfg) {
             try? data.write(to: URL(fileURLWithPath: configPath))
+        }
+    }
+
+    func setAutoStageCLITools(_ enabled: Bool) {
+        autoStageCLITools = enabled
+        saveConfig()
+        if enabled {
+            log("Enabled automatic NVMe staging for external terminal/CLI tools")
+            refreshAndSyncCLIToolsAsync()
+        } else {
+            log("Disabled automatic CLI shims — restoring original symlinks")
+            scanQueue.async { [weak self] in
+                guard let self else { return }
+                for cli in self.cliApps {
+                    self.restoreShimsForCLI(cli)
+                }
+            }
         }
     }
 
@@ -1028,17 +1099,111 @@ final class StageEngine: ObservableObject {
     }
 
     private func coldExists(at coldPath: String) -> Bool {
+        guard DriveManager.isVolumeMounted(for: coldPath) else { return false }
         let fm = FileManager.default
         return fm.fileExists(atPath: archivePath(for: coldPath)) || fm.fileExists(atPath: coldPath)
     }
 
-    /// Automatically upgrades any older stubs (which used synthetic `com.appstage.stub.*` bundle IDs)
-    /// to carry the real `CFBundleIdentifier`, `CFBundleURLTypes`, and `CFBundleDocumentTypes`,
-    /// so macOS routes web links, custom URL schemes, Spotlight, and Open With straight to `/Applications/<App>.app`.
+    private func unavailableDriveMessage(for coldPath: String, itemName: String) -> (title: String, detail: String) {
+        let drive = (DriveManager.volumeRoot(for: coldPath) as NSString).lastPathComponent
+        if let renamed = DriveManager.renamedMount(for: coldPath) {
+            return (
+                title: "\"\(drive)\" Mounted at Wrong Path",
+                detail: "\"\(drive)\" is connected at \(renamed.mountPath) because a stale folder is blocking \(DriveManager.volumeRoot(for: coldPath)). Unmount \"\(drive)\", remove the empty/stale \(DriveManager.volumeRoot(for: coldPath)) folder, and reconnect."
+            )
+        }
+        return (
+            title: "Connect \"\(drive)\" to Open \(itemName)",
+            detail: "\(itemName) is stored on \(drive). Plug in the drive and try again."
+        )
+    }
+
+    private func isPIDAlive(_ pid: Int32) -> Bool {
+        guard pid > 1 else { return false }
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
+    }
+
+    private func recordAppPIDLease(_ pid: Int32?, for appFileName: String) {
+        guard let pid, pid > 1 else { return }
+        stateLock.lock()
+        var set = leasedAppPIDs[appFileName] ?? []
+        set.insert(pid)
+        leasedAppPIDs[appFileName] = set
+        stateLock.unlock()
+    }
+
+    private func hasLiveAppPIDLease(for appFileName: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard var set = leasedAppPIDs[appFileName], !set.isEmpty else { return false }
+        set = set.filter { isPIDAlive($0) }
+        leasedAppPIDs[appFileName] = set
+        return !set.isEmpty
+    }
+
+    private func recordCLIPIDLease(_ pid: Int32?, for cliId: String) {
+        guard let pid, pid > 1 else { return }
+        stateLock.lock()
+        var set = leasedCLIPIDs[cliId] ?? []
+        set.insert(pid)
+        leasedCLIPIDs[cliId] = set
+        stateLock.unlock()
+    }
+
+    private func hasLiveCLIPIDLease(for cliId: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard var set = leasedCLIPIDs[cliId], !set.isEmpty else { return false }
+        set = set.filter { isPIDAlive($0) }
+        leasedCLIPIDs[cliId] = set
+        return !set.isEmpty
+    }
+
+    private func notifySyncProgress(key: String, message: String) {
+        stateLock.lock()
+        let waiters = syncWaiters[key] ?? []
+        stateLock.unlock()
+        for w in waiters {
+            w.onProgress(message)
+        }
+    }
+
+    private func completeSyncWaiters(key: String, ok: Bool, payload: [String: Any]) {
+        stateLock.lock()
+        let waiters = syncWaiters.removeValue(forKey: key) ?? []
+        stateLock.unlock()
+        for w in waiters {
+            w.onComplete(ok, payload)
+        }
+    }
+
+    /// True if another running or pinned app/CLI holds a lease on the same shared data directory (e.g. ~/.cursor shared by Cursor.app and cursor-agent).
+    private func isSharedDataDirInUse(_ dd: DataDirMapping, excludingApp: String? = nil, excludingCLI: String? = nil) -> Bool {
+        let targetSlug = dd.slug.lowercased()
+        let targetSym = dd.symlinkPath.lowercased()
+        for otherApp in apps where otherApp.appFileName != excludingApp {
+            let uses = otherApp.dataDirs.contains { $0.slug.lowercased() == targetSlug || $0.symlinkPath.lowercased() == targetSym }
+            if uses && (otherApp.pinnedToNVMe || isAppRunning(otherApp)) {
+                return true
+            }
+        }
+        for otherCLI in cliApps where otherCLI.id != excludingCLI {
+            let uses = otherCLI.dataDirs.contains { $0.slug.lowercased() == targetSlug || $0.symlinkPath.lowercased() == targetSym }
+            if uses && (otherCLI.pinnedToNVMe || isCLIRunning(otherCLI)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Automatically upgrades any older stubs to carry the real `CFBundleIdentifier`, `CFBundleURLTypes`,
+    /// `CFBundleDocumentTypes`, `--args` forwarding, and mirrored `AppStageExec` CLI/direct-exec shims
+    /// (`Contents/MacOS/<RealExecutable>` and embedded CLI helpers).
     func upgradeLegacyStubsAsync() {
         let currentApps = self.apps
         guard !currentApps.isEmpty else { return }
-        scanQueue.async { [weak self] in
+        stubUpgradeQueue.async { [weak self] in
             guard let self else { return }
             var upgradedCount = 0
             for app in currentApps {
@@ -1046,8 +1211,12 @@ final class StageEngine: ObservableObject {
                 let plistPath = "\(masterStub)/Contents/Info.plist"
                 guard let info = NSDictionary(contentsOfFile: plistPath) else { continue }
                 let curBID = (info["CFBundleIdentifier"] as? String) ?? ""
+                let stubVer = (info["AppStageStubVersion"] as? Int) ?? 1
                 let hasURLTypes = info["CFBundleURLTypes"] != nil
-                let needsUpgrade = curBID.hasPrefix("com.appstage.stub.") || curBID != app.bundleIdentifier || (app.appFileName == "Helium.app" && !hasURLTypes)
+                let needsUpgrade = curBID.hasPrefix("com.appstage.stub.")
+                    || curBID != app.bundleIdentifier
+                    || stubVer < ArchiveTransfer.currentStubVersion
+                    || (app.appFileName == "Helium.app" && !hasURLTypes)
                 if needsUpgrade && DriveManager.isVolumeMounted(for: app.coldAppPath) {
                     if ArchiveTransfer.upgradeStubFromArchiveOrApp(
                         appFileName: app.appFileName,
@@ -1063,15 +1232,19 @@ final class StageEngine: ObservableObject {
                 }
             }
             if upgradedCount > 0 {
-                self.log("Upgraded \(upgradedCount) app launcher stubs with real bundle IDs & URL scheme handlers")
+                self.log("Upgraded \(upgradedCount) app launcher stubs (v\(ArchiveTransfer.currentStubVersion): direct exec, CLI helpers & --args)")
             }
         }
     }
 
     /// Detects whether an app is running — including self-bootstrapped runtimes like Discord Phoenix
-    /// whose real binary launches from `~/Library/Application Support/discord/phoenix-*/Discord.app`.
+    /// and terminal/CLI callers holding an active PID lease.
     /// Ignores transient `AppStageStub` launcher processes even though stubs share the real bundle ID.
     func isAppRunning(_ app: ManagedApp) -> Bool {
+        if hasLiveAppPIDLease(for: app.appFileName) {
+            return true
+        }
+
         for running in NSWorkspace.shared.runningApplications {
             if running.executableURL?.lastPathComponent == "AppStageStub" {
                 continue
@@ -1129,8 +1302,19 @@ final class StageEngine: ObservableObject {
                 initial[app.appFileName] = .offloaded
             }
         }
+        var initialCLI: [String: AppLiveStatus] = [:]
+        for cli in cliApps {
+            if cli.pinnedToNVMe {
+                initialCLI[cli.id] = .pinnedOnNVMe
+            } else if persistedState.stagedCLIs[cli.id]?.isStagedOnNVMe == true {
+                initialCLI[cli.id] = .activeOnNVMe
+            } else {
+                initialCLI[cli.id] = .offloaded
+            }
+        }
         DispatchQueue.main.async {
             self.statuses = initial
+            self.cliStatuses = initialCLI
         }
     }
 
@@ -1140,34 +1324,67 @@ final class StageEngine: ObservableObject {
         }
     }
 
-    // MARK: - 1. Managed App Stage & Launch (Fixed: Full Sequential Streaming .aar!)
+    private func setCLIStatus(_ cliId: String, _ status: AppLiveStatus) {
+        DispatchQueue.main.async {
+            self.cliStatuses[cliId] = status
+        }
+    }
 
-    func stageAndLaunch(appFileName: String, urls: [String] = []) {
+    // MARK: - 1. Managed App Stage & Launch (GUI + Direct CLI/Binary Sync Support)
+
+    func stageAndLaunch(
+        appFileName: String,
+        urls: [String] = [],
+        args: [String] = [],
+        launchApp: Bool = true,
+        callerPid: Int32? = nil,
+        onProgress: ((String) -> Void)? = nil,
+        completion: ((Bool, [String: Any]) -> Void)? = nil
+    ) {
         guard let app = apps.first(where: { $0.appFileName == appFileName }) else {
             log("Unknown app requested: \(appFileName)")
+            completion?(false, ["ok": false, "error": "Unknown managed app: \(appFileName)"])
             return
         }
 
         cancelGraceTimer(for: app.appFileName)
+        recordAppPIDLease(callerPid, for: app.appFileName)
 
         if FileManager.default.fileExists(atPath: app.activeAppPath) && !isStubBundle(at: app.activeAppPath) {
             log("\(app.name) already on Mac SSD — launching directly")
-            openRealApp(app, urls: urls)
+            setStatus(app.appFileName, app.pinnedToNVMe ? .pinnedOnNVMe : .activeOnNVMe)
+            if launchApp {
+                openRealApp(app, urls: urls, args: args)
+            }
+            completion?(true, ["ok": true, "activeAppPath": app.activeAppPath])
             return
         }
 
+        let waiterKey = "app:\(app.appFileName)"
         stateLock.lock()
         if inFlight.contains(app.appFileName) {
-            if !urls.isEmpty {
-                var queued = pendingLaunchURLs[app.appFileName] ?? []
-                for u in urls where !queued.contains(u) { queued.append(u) }
-                pendingLaunchURLs[app.appFileName] = queued
+            if launchApp {
+                if !urls.isEmpty {
+                    var queued = pendingLaunchURLs[app.appFileName] ?? []
+                    for u in urls where !queued.contains(u) { queued.append(u) }
+                    pendingLaunchURLs[app.appFileName] = queued
+                }
+                if !args.isEmpty {
+                    pendingLaunchArgs[app.appFileName] = args
+                }
+            }
+            if let completion {
+                syncWaiters[waiterKey, default: []].append(SyncWaiter(onProgress: onProgress ?? { _ in }, onComplete: completion))
             }
             stateLock.unlock()
             return
         }
         inFlight.insert(app.appFileName)
         pendingLaunchURLs.removeValue(forKey: app.appFileName)
+        pendingLaunchArgs.removeValue(forKey: app.appFileName)
+        if let completion {
+            syncWaiters[waiterKey, default: []].append(SyncWaiter(onProgress: onProgress ?? { _ in }, onComplete: completion))
+        }
         stateLock.unlock()
         clearCancelled(app.appFileName)
 
@@ -1175,15 +1392,18 @@ final class StageEngine: ObservableObject {
             stateLock.lock()
             inFlight.remove(app.appFileName)
             stateLock.unlock()
-            let drive = app.driveName
-            log("Cannot launch \(app.name): drive \(drive) not connected")
-            DispatchQueue.main.async {
-                let alert = NSAlert()
-                alert.messageText = "Connect \"\(drive)\" to Open \(app.name)"
-                alert.informativeText = "\(app.name) is stored on \(drive). Plug in the drive and try again."
-                alert.alertStyle = .warning
-                NSApp.activate(ignoringOtherApps: true)
-                alert.runModal()
+            let msg = unavailableDriveMessage(for: app.coldAppPath, itemName: app.name)
+            log("Cannot launch \(app.name): \(msg.title)")
+            completeSyncWaiters(key: waiterKey, ok: false, payload: ["ok": false, "error": "\(msg.title). \(msg.detail)"])
+            if launchApp {
+                DispatchQueue.main.async {
+                    let alert = NSAlert()
+                    alert.messageText = msg.title
+                    alert.informativeText = msg.detail
+                    alert.alertStyle = .warning
+                    NSApp.activate(ignoringOtherApps: true)
+                    alert.runModal()
+                }
             }
             return
         }
@@ -1203,26 +1423,34 @@ final class StageEngine: ObservableObject {
             iconPath: iconPath,
             isCancellable: true
         ))
+        notifySyncProgress(key: waiterKey, message: "Loading \(app.name) from \(app.driveName) to Mac SSD…")
 
-        DispatchQueue.main.async { [weak self] in
-            HUDWindowController.shared.show(
-                title: "Starting \(app.name)",
-                subtitle: "Loading from \(app.driveName) to Mac SSD…",
-                iconPath: iconPath,
-                onCancel: { [weak self] in
-                    self?.cancelTransfer(key: app.appFileName)
-                }
-            )
+        if launchApp {
+            DispatchQueue.main.async { [weak self] in
+                HUDWindowController.shared.show(
+                    title: "Starting \(app.name)",
+                    subtitle: "Loading from \(app.driveName) to Mac SSD…",
+                    iconPath: iconPath,
+                    onCancel: { [weak self] in
+                        self?.cancelTransfer(key: app.appFileName)
+                    }
+                )
+            }
         }
 
         workQueue.async { [weak self] in
             guard let self else { return }
+            var completedOK = false
+            var completionPayload: [String: Any] = ["ok": false, "error": "Failed loading \(app.name)"]
             defer {
                 self.stateLock.lock()
                 self.inFlight.remove(app.appFileName)
                 self.stateLock.unlock()
                 self.removeTransfer(id: app.appFileName)
-                DispatchQueue.main.async { HUDWindowController.shared.hide() }
+                if launchApp {
+                    DispatchQueue.main.async { HUDWindowController.shared.hide() }
+                }
+                self.completeSyncWaiters(key: waiterKey, ok: completedOK, payload: completionPayload)
                 self.refreshDiskSpace()
             }
 
@@ -1244,8 +1472,11 @@ final class StageEngine: ObservableObject {
                         iconPath: iconPath,
                         isCancellable: true
                     ))
-                    DispatchQueue.main.async {
-                        HUDWindowController.shared.update(subtitle: subtitle, detail: upd.detailText, progress: upd.fraction)
+                    self.notifySyncProgress(key: waiterKey, message: "\(subtitle) \(upd.detailText)")
+                    if launchApp {
+                        DispatchQueue.main.async {
+                            HUDWindowController.shared.update(subtitle: subtitle, detail: upd.detailText, progress: upd.fraction)
+                        }
                     }
                 }
             }
@@ -1282,7 +1513,9 @@ final class StageEngine: ObservableObject {
 
             if !appOK {
                 ArchiveTransfer.forceRemove(stagingAppPath)
-                self.setStatus(app.appFileName, self.isCancelled(app.appFileName) ? .offloaded : .error(message: "Load failed"))
+                let wasCancelled = self.isCancelled(app.appFileName)
+                self.setStatus(app.appFileName, wasCancelled ? .offloaded : .error(message: "Load failed"))
+                completionPayload = ["ok": false, "error": wasCancelled ? "Cancelled" : "Failed loading \(app.name) from \(app.driveName)"]
                 return
             }
 
@@ -1297,6 +1530,7 @@ final class StageEngine: ObservableObject {
                     if self.isCancelled(app.appFileName) {
                         ArchiveTransfer.forceRemove(stagingAppPath)
                         self.setStatus(app.appFileName, .offloaded)
+                        completionPayload = ["ok": false, "error": "Cancelled"]
                         return
                     }
                     let dataAAR = self.archivePath(for: dd.coldPath)
@@ -1345,6 +1579,7 @@ final class StageEngine: ObservableObject {
                             if self.isCancelled(app.appFileName) {
                                 ArchiveTransfer.forceRemove(stagingAppPath)
                                 self.setStatus(app.appFileName, .offloaded)
+                                completionPayload = ["ok": false, "error": "Cancelled"]
                                 return
                             }
                             continue
@@ -1393,6 +1628,7 @@ final class StageEngine: ObservableObject {
                                 if self.isCancelled(app.appFileName) {
                                     ArchiveTransfer.forceRemove(stagingAppPath)
                                     self.setStatus(app.appFileName, .offloaded)
+                                    completionPayload = ["ok": false, "error": "Cancelled"]
                                     return
                                 }
                                 continue
@@ -1424,11 +1660,13 @@ final class StageEngine: ObservableObject {
                 }
                 ArchiveTransfer.forceRemove(stagingAppPath)
                 self.setStatus(app.appFileName, .error(message: "Swap failed"))
+                completionPayload = ["ok": false, "error": "Swap failed for \(app.name): \(error.localizedDescription)"]
                 return
             }
 
             self.stateLock.lock()
             let extraQueuedURLs = self.pendingLaunchURLs.removeValue(forKey: app.appFileName) ?? []
+            let extraQueuedArgs = self.pendingLaunchArgs.removeValue(forKey: app.appFileName) ?? []
             self.persistedState.apps[app.appFileName] = PersistedAppState(
                 appFileName: app.appFileName,
                 isStagedOnNVMe: true,
@@ -1443,19 +1681,29 @@ final class StageEngine: ObservableObject {
 
             var allURLs = urls
             for u in extraQueuedURLs where !allURLs.contains(u) { allURLs.append(u) }
+            let allArgs = !args.isEmpty ? args : extraQueuedArgs
 
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(t0))
-            self.log("Loaded \(app.name) to Mac SSD in \(elapsed)s (data dirs: \(stagedSlugs.count), urls: \(allURLs.count))")
+            self.log("Loaded \(app.name) to Mac SSD in \(elapsed)s (data dirs: \(stagedSlugs.count), urls: \(allURLs.count), args: \(allArgs.count), launch: \(launchApp))")
             self.setStatus(app.appFileName, app.pinnedToNVMe ? .pinnedOnNVMe : .activeOnNVMe)
-            self.openRealApp(app, urls: allURLs)
+
+            completedOK = true
+            completionPayload = ["ok": true, "activeAppPath": app.activeAppPath]
+
+            if launchApp {
+                self.openRealApp(app, urls: allURLs, args: allArgs)
+            }
         }
     }
 
-    private func openRealApp(_ app: ManagedApp, urls: [String]) {
+    private func openRealApp(_ app: ManagedApp, urls: [String], args: [String] = []) {
         DispatchQueue.main.async {
             let appURL = URL(fileURLWithPath: app.activeAppPath)
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
+            if !args.isEmpty {
+                config.arguments = args
+            }
             let parsedURLs: [URL] = urls.compactMap { raw in
                 if raw.contains("://"), let u = URL(string: raw) {
                     return u
@@ -1634,6 +1882,10 @@ final class StageEngine: ObservableObject {
 
             // 2. Pack staged data dirs as fast single-file .aar archives, flip symlinks back (or empty in-place), free Mac SSD
             for dd in app.dataDirs {
+                if self.isSharedDataDirInUse(dd, excludingApp: app.appFileName) {
+                    self.log("Keeping shared data dir \(dd.label) on Mac SSD (used by an active CLI/app)")
+                    continue
+                }
                 let dataAAR = self.archivePath(for: dd.coldPath)
 
                 if dd.stageInPlace {
@@ -3430,6 +3682,9 @@ final class StageEngine: ObservableObject {
         for app in apps where !app.pinnedToNVMe && !isAppRunning(app) {
             offloadApp(appFileName: app.appFileName)
         }
+        for cli in cliApps where !cli.pinnedToNVMe && !isCLIRunning(cli) {
+            offloadCLI(cliId: cli.id)
+        }
         stateLock.lock()
         let files = Array(persistedState.stagedFiles.values)
         stateLock.unlock()
@@ -3485,8 +3740,11 @@ final class StageEngine: ObservableObject {
             self?.refreshAllAsync()
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
                 self?.refreshDiskSpace()
+                self?.upgradeLegacyStubsAsync()
+                self?.refreshAndSyncCLIToolsAsync()
                 self?.reconcileAll()
                 self?.reconcileStagedFiles()
+                self?.reconcileStagedCLIs()
                 self?.processPendingAutoOffloads()
             }
         }
@@ -3861,7 +4119,1261 @@ final class StageEngine: ObservableObject {
         }
     }
 
-    // MARK: - Unix Domain Socket Server
+    // MARK: - 9. Terminal / CLI App Auto-Staging Engine (Zero-HDD Execution + Self-Updater Safe)
+
+    private func shQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func fastSidecarPaths(for coldDir: String) -> (aar: String, meta: String) {
+        let std = (coldDir as NSString).standardizingPath
+        let parent = (std as NSString).deletingLastPathComponent
+        let base = (std as NSString).lastPathComponent
+        return (
+            aar: "\(parent)/.appstage_fast_\(base).aar",
+            meta: "\(parent)/.appstage_fast_\(base).meta.json"
+        )
+    }
+
+    private func directoryFingerprint(at dir: String) -> DirectoryFingerprint? {
+        var rootSt = stat()
+        guard stat(dir, &rootSt) == 0 else { return nil }
+        let rootMTime = TimeInterval(rootSt.st_mtimespec.tv_sec) + TimeInterval(rootSt.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        var childMTimes: [String: TimeInterval] = [:]
+        // Stat up to 250 top-level entries (O(1) on directory metadata, never walks deep subtrees!)
+        for name in entries.prefix(250) {
+            let p = "\(dir)/\(name)"
+            var st = stat()
+            if lstat(p, &st) == 0 {
+                childMTimes[name] = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+            }
+        }
+        return DirectoryFingerprint(rootMTime: rootMTime, entryCount: entries.count, childMTimes: childMTimes)
+    }
+
+    private func isFastFileSidecarFresh(for filePath: String, size: Int64, mtime: TimeInterval) -> Bool {
+        let sidecar = fastSidecarPaths(for: filePath)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sidecar.aar),
+              fm.fileExists(atPath: sidecar.meta),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: sidecar.meta)),
+              let saved = try? JSONDecoder().decode(FileFingerprint.self, from: data) else {
+            return false
+        }
+        return saved.size == size && saved.mtime == mtime
+    }
+
+    private func saveFastFileSidecarMeta(for filePath: String, size: Int64, mtime: TimeInterval) {
+        let sidecar = fastSidecarPaths(for: filePath)
+        let fp = FileFingerprint(size: size, mtime: mtime)
+        if let data = try? JSONEncoder().encode(fp) {
+            try? data.write(to: URL(fileURLWithPath: sidecar.meta), options: .atomic)
+        }
+    }
+
+    private func isFastSidecarFresh(for coldDir: String) -> Bool {
+        let sidecar = fastSidecarPaths(for: coldDir)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sidecar.aar),
+              fm.fileExists(atPath: sidecar.meta),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: sidecar.meta)),
+              let saved = try? JSONDecoder().decode(DirectoryFingerprint.self, from: data),
+              let current = directoryFingerprint(at: coldDir) else {
+            return false
+        }
+        return saved == current
+    }
+
+    private func saveFastSidecarMeta(for coldDir: String) {
+        guard let fp = directoryFingerprint(at: coldDir) else { return }
+        let sidecar = fastSidecarPaths(for: coldDir)
+        if let data = try? JSONEncoder().encode(fp) {
+            try? data.write(to: URL(fileURLWithPath: sidecar.meta), options: .atomic)
+        }
+    }
+
+    private func writeCLIShim(at shimPath: String, cliId: String, targetPath: String) -> Bool {
+        let fm = FileManager.default
+        let parent = (shimPath as NSString).deletingLastPathComponent
+        try? fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
+
+        // Idempotent check: skip rewriting if already identical AppStage shim
+        if let meta = DriveManager.readCLIShimMetadata(at: shimPath),
+           meta.cliId == cliId,
+           meta.targetPath == targetPath {
+            return false
+        }
+
+        // Safety: only overwrite an existing AppStage shim, a symlink resolving to /Volumes/*, or a missing path
+        var st = stat()
+        if lstat(shimPath, &st) == 0 {
+            let isExistingShim = DriveManager.isAppStageCLIShim(at: shimPath)
+            let isExternalLink: Bool = {
+                guard (st.st_mode & S_IFMT) == S_IFLNK else { return false }
+                let real = (shimPath as NSString).resolvingSymlinksInPath
+                return DriveManager.isExternalPath(real)
+            }()
+            guard isExistingShim || isExternalLink else {
+                log("Skipped shimming \(shimPath): existing non-external file")
+                return false
+            }
+        }
+
+        let execBin = "/Applications/AppStage.app/Contents/Resources/AppStageExec"
+        let content = """
+        #!/bin/sh
+        # APPSTAGE-CLI-SHIM:\(cliId)
+        # APPSTAGE-CLI-TARGET:\(targetPath)
+        if [ -x \(shQuote(execBin)) ]; then
+          exec \(shQuote(execBin)) --cli \(shQuote(cliId)) --target \(shQuote(targetPath)) --invoked-as "$0" -- "$@"
+        fi
+        exec \(shQuote(targetPath)) "$@"
+
+        """
+
+        let tmp = "\(shimPath).appstage_shim_\(UUID().uuidString.prefix(6))"
+        unlink(tmp)
+        do {
+            try content.write(toFile: tmp, atomically: false, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmp)
+            if Darwin.rename(tmp, shimPath) != 0 {
+                unlink(tmp)
+                return false
+            }
+            return true
+        } catch {
+            unlink(tmp)
+            return false
+        }
+    }
+
+    private func installShimsForCLI(_ cli: ManagedCLIApp) -> Int {
+        var updated = 0
+        for shimPath in cli.shimPaths {
+            let target = cli.shimTargets[shimPath] ?? cli.sourceExecutablePath
+            if writeCLIShim(at: shimPath, cliId: cli.id, targetPath: target) {
+                updated += 1
+            }
+        }
+        return updated
+    }
+
+    func restoreShimsForCLI(_ cli: ManagedCLIApp) {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let localBin = "\(home)/.local/bin"
+
+        for shimPath in cli.shimPaths {
+            guard let meta = DriveManager.readCLIShimMetadata(at: shimPath), meta.cliId == cli.id else {
+                continue
+            }
+            let target = meta.targetPath ?? cli.shimTargets[shimPath] ?? cli.sourceExecutablePath
+            // If this was a shadow shim created in ~/.local/bin for a binary that lives elsewhere (e.g. /opt/homebrew/bin/opencode or ~/.kimi-code/bin/kimi),
+            // check whether the original tool was in another PATH dir; otherwise restore symlink to target!
+            if shimPath.hasPrefix("\(localBin)/") &&
+               (target.hasPrefix("/opt/homebrew/bin/") || target.hasPrefix("\(home)/.kimi-code/bin/") || target.hasPrefix("\(home)/.cargo/bin/") || target.hasPrefix("\(home)/go/bin/") || target.hasPrefix("\(home)/.grok/bin/")) {
+                unlink(shimPath)
+            } else {
+                _ = ArchiveTransfer.atomicSymlink(target: target, at: shimPath)
+            }
+        }
+    }
+
+    func refreshAndSyncCLIToolsAsync(completion: ((Int, Int) -> Void)? = nil) {
+        cliScanQueue.async { [weak self] in
+            guard let self else { return }
+            let existing = self.cliApps
+            let currentApps = self.apps
+            let discovered = DriveManager.discoverExternalCLITools(existing: existing, managedApps: currentApps)
+
+            var shimsUpdated = 0
+            if self.autoStageCLITools {
+                for cli in discovered {
+                    shimsUpdated += self.installShimsForCLI(cli)
+                }
+            }
+
+            DispatchQueue.main.async {
+                let changed = (self.cliApps != discovered)
+                self.cliApps = discovered
+                for cli in discovered {
+                    if self.cliStatuses[cli.id] == nil {
+                        if cli.pinnedToNVMe {
+                            self.cliStatuses[cli.id] = .pinnedOnNVMe
+                        } else if self.persistedState.stagedCLIs[cli.id]?.isStagedOnNVMe == true {
+                            self.cliStatuses[cli.id] = .activeOnNVMe
+                        } else {
+                            self.cliStatuses[cli.id] = .offloaded
+                        }
+                    }
+                }
+                if changed {
+                    self.saveConfig()
+                }
+                if shimsUpdated > 0 {
+                    self.log("Synced \(discovered.count) external terminal/CLI tools (\(shimsUpdated) NVMe shims installed/updated)")
+                }
+                completion?(discovered.count, shimsUpdated)
+            }
+        }
+    }
+
+    private func startLocalBinWatcher() {
+        stopLocalBinWatcher()
+        let localBin = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.local/bin"
+        try? FileManager.default.createDirectory(atPath: localBin, withIntermediateDirectories: true)
+
+        let fd = Darwin.open(localBin, O_EVTONLY)
+        guard fd >= 0 else { return }
+        binWatcherFD = fd
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .extend, .link],
+            queue: cliScanQueue
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.binDebounceWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.autoStageCLITools else { return }
+                self.refreshAndSyncCLIToolsAsync()
+            }
+            self.binDebounceWorkItem = item
+            self.cliScanQueue.asyncAfter(deadline: .now() + 1.2, execute: item)
+        }
+        source.setCancelHandler { [weak self] in
+            if let fdToClose = self?.binWatcherFD, fdToClose >= 0 {
+                Darwin.close(fdToClose)
+                self?.binWatcherFD = -1
+            }
+        }
+        binWatcher = source
+        source.resume()
+        log("Live ~/.local/bin watcher active (keeps CLI NVMe shims synced across self-updates)")
+    }
+
+    private func stopLocalBinWatcher() {
+        binDebounceWorkItem?.cancel()
+        binDebounceWorkItem = nil
+        if let watcher = binWatcher {
+            watcher.cancel()
+            binWatcher = nil
+        } else if binWatcherFD >= 0 {
+            Darwin.close(binWatcherFD)
+            binWatcherFD = -1
+        }
+    }
+
+    func isCLIRunning(_ cli: ManagedCLIApp) -> Bool {
+        if hasLiveCLIPIDLease(for: cli.id) {
+            return true
+        }
+        let runtimeDir = "\(cliStagingDir)/\(cli.id)/"
+        if FileManager.default.fileExists(atPath: runtimeDir),
+           pgrepMatches(NSRegularExpression.escapedPattern(for: runtimeDir)) {
+            return true
+        }
+        if let sym = cli.runtimeSymlinkPath,
+           let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: sym),
+           dest.hasPrefix(cliStagingDir),
+           pgrepMatches(NSRegularExpression.escapedPattern(for: "\(sym)/")) {
+            return true
+        }
+        if cli.stagingMode == "dataOnly" {
+            for cmd in cli.commands {
+                if pgrepMatches("(^|/)\\b\(NSRegularExpression.escapedPattern(for: cmd))(\\b|$)") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func cancelCLIGraceTimer(for cliId: String) {
+        if let t = cliGraceTimers.removeValue(forKey: cliId) {
+            t.cancel()
+        }
+    }
+
+    private func scheduleCLIGraceOffload(for cli: ManagedCLIApp) {
+        cancelCLIGraceTimer(for: cli.id)
+        var remaining = max(5, cliGraceSeconds)
+        setCLIStatus(cli.id, .waitingGrace(secondsLeft: remaining))
+        log("\(cli.name) idle — freeing Mac SSD space in \(remaining)s")
+
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            if self.isCLIRunning(cli) {
+                self.cancelCLIGraceTimer(for: cli.id)
+                self.setCLIStatus(cli.id, cli.pinnedToNVMe ? .pinnedOnNVMe : .activeOnNVMe)
+                return
+            }
+            remaining -= 1
+            if remaining <= 0 {
+                self.cancelCLIGraceTimer(for: cli.id)
+                self.offloadCLI(cliId: cli.id)
+            } else {
+                self.setCLIStatus(cli.id, .waitingGrace(secondsLeft: remaining))
+            }
+        }
+        cliGraceTimers[cli.id] = timer
+        timer.resume()
+    }
+
+    func togglePinCLI(cliId: String) {
+        guard let idx = cliApps.firstIndex(where: { $0.id == cliId }) else { return }
+        cliApps[idx].pinnedToNVMe.toggle()
+        let isPinned = cliApps[idx].pinnedToNVMe
+        let cli = cliApps[idx]
+        saveConfig()
+
+        if isPinned {
+            cancelCLIGraceTimer(for: cliId)
+            stageCLISync(cliId: cliId, requestedTarget: nil, invokedAs: nil, callerPid: nil, onProgress: nil) { _, _ in }
+        } else {
+            if isCLIRunning(cli) {
+                setCLIStatus(cliId, .activeOnNVMe)
+            } else {
+                offloadCLI(cliId: cliId)
+            }
+        }
+    }
+
+    /// Stages a managed CLI tool's binary/runtime bundle AND linked data directories onto Mac SSD synchronously.
+    /// Safe for concurrent callers (coalesces waiters) and instant (<1ms) when already staged on NVMe!
+    func stageCLISync(
+        cliId: String,
+        requestedTarget: String?,
+        invokedAs: String?,
+        callerPid: Int32?,
+        probeOnly: Bool = false,
+        onProgress: ((String) -> Void)?,
+        completion: @escaping (Bool, [String: Any]) -> Void
+    ) {
+        guard let cli = cliApps.first(where: { $0.id == cliId }) else {
+            // Try a quick synchronous re-discovery in case a brand-new CLI shim was just called
+            if let fallback = requestedTarget, FileManager.default.isExecutableFile(atPath: fallback) {
+                stageArbitraryExecutableSync(rawPath: fallback, callerPid: callerPid, onProgress: onProgress, completion: completion)
+                return
+            }
+            completion(false, ["ok": false, "error": "Unknown CLI tool: \(cliId)"])
+            return
+        }
+
+        cancelCLIGraceTimer(for: cli.id)
+        recordCLIPIDLease(callerPid, for: cli.id)
+
+        let fm = FileManager.default
+        let key = "cli:\(cli.id)"
+        let effectiveLogicalTarget = (requestedTarget?.isEmpty == false) ? requestedTarget! : cli.sourceExecutablePath
+
+        // Helper to compute final NVMe execPath once runtime is staged
+        func resolveStagedExecPath(nvmeRuntimeRoot: String) -> String? {
+            switch cli.stagingMode {
+            case "dataOnly":
+                return effectiveLogicalTarget
+            case "singleFile":
+                let baseName = (effectiveLogicalTarget as NSString).lastPathComponent
+                let candidate = "\(nvmeRuntimeRoot)/\(baseName)"
+                return fm.isExecutableFile(atPath: candidate) ? candidate : nil
+            case "bundleDir":
+                let realTarget = (effectiveLogicalTarget as NSString).resolvingSymlinksInPath
+                if let srcDir = cli.runtimeSourceDir {
+                    let stdSrc = (srcDir as NSString).resolvingSymlinksInPath
+                    let prefix = stdSrc.hasSuffix("/") ? stdSrc : "\(stdSrc)/"
+                    if realTarget.hasPrefix(prefix) {
+                        let rel = String(realTarget.dropFirst(prefix.count))
+                        let cand = "\(nvmeRuntimeRoot)/\(rel)"
+                        if fm.isExecutableFile(atPath: cand) { return cand }
+                    }
+                }
+                if let rel = cli.runtimeRelativeExec {
+                    let cand = "\(nvmeRuntimeRoot)/\(rel)"
+                    if fm.isExecutableFile(atPath: cand) { return cand }
+                }
+                return nil
+            case "symlinkDir":
+                // Because runtimeSymlinkPath now points to nvmeRuntimeRoot, resolving effectiveLogicalTarget lands on NVMe!
+                let resolved = (effectiveLogicalTarget as NSString).resolvingSymlinksInPath
+                if resolved.hasPrefix(nvmeRuntimeRoot) && fm.isExecutableFile(atPath: resolved) {
+                    return resolved
+                }
+                if let rel = cli.runtimeRelativeExec {
+                    let cand = "\(nvmeRuntimeRoot)/\(rel)"
+                    if fm.isExecutableFile(atPath: cand) { return cand }
+                }
+                return fm.isExecutableFile(atPath: effectiveLogicalTarget) ? effectiveLogicalTarget : nil
+            default:
+                return nil
+            }
+        }
+
+        // Fast path: check if runtime AND all linked dataDirs are ALREADY staged & up to date on NVMe!
+        let nvmeRuntimeRoot = "\(cliStagingDir)/\(cli.id)/runtime"
+        stateLock.lock()
+        let persisted = persistedState.stagedCLIs[cli.id]
+        let isBusy = inFlight.contains(key)
+        stateLock.unlock()
+
+        if !isBusy, let persisted, persisted.isStagedOnNVMe {
+            var allDataStaged = true
+            if cli.stageDataDirs {
+                for dd in cli.dataDirs {
+                    let localDataPath = "\(dataStagingDir)/\(dd.slug)"
+                    let curDest = try? fm.destinationOfSymbolicLink(atPath: dd.symlinkPath)
+                    if curDest != localDataPath || !fm.fileExists(atPath: localDataPath) {
+                        allDataStaged = false
+                        break
+                    }
+                }
+            }
+            var runtimeStillCurrent = true
+            if cli.stagingMode == "singleFile" {
+                let realSrc = (effectiveLogicalTarget as NSString).resolvingSymlinksInPath
+                var st = stat()
+                if stat(realSrc, &st) == 0 {
+                    let curM = TimeInterval(st.st_mtimespec.tv_sec)
+                    let curS = Int64(st.st_size)
+                    if curS != persisted.sourceSize || curM != persisted.sourceMTime {
+                        runtimeStillCurrent = false
+                    }
+                }
+            } else if cli.stagingMode == "symlinkDir", let sym = cli.runtimeSymlinkPath {
+                let curDest = try? fm.destinationOfSymbolicLink(atPath: sym)
+                if curDest != nvmeRuntimeRoot || !fm.fileExists(atPath: nvmeRuntimeRoot) {
+                    runtimeStillCurrent = false
+                }
+            }
+
+            if allDataStaged && runtimeStillCurrent, let execPath = resolveStagedExecPath(nvmeRuntimeRoot: nvmeRuntimeRoot) {
+                setCLIStatus(cli.id, cli.pinnedToNVMe ? .pinnedOnNVMe : .activeOnNVMe)
+                completion(true, ["ok": true, "execPath": execPath])
+                return
+            }
+        }
+
+        // For non-interactive headless `--version` / `--help` background health probes (e.g. T3 Code polling every 90s),
+        // avoid pulling hundreds of MB off external drives when the CLI is currently offloaded.
+        if probeOnly {
+            let direct = (effectiveLogicalTarget as NSString).resolvingSymlinksInPath
+            if fm.isExecutableFile(atPath: direct) {
+                completion(true, ["ok": true, "bypassProbe": true, "execPath": direct])
+                return
+            }
+        }
+
+        // Coalesce concurrent requests (or cancel an in-progress offload for this same CLI!)
+        let waiterKey = "cli:\(cli.id)"
+        stateLock.lock()
+        if inFlight.contains(key) {
+            if offloadingKeys.contains(key) {
+                // Cancel non-destructive offload (NVMe copy stays intact!), then retry once offload exits
+                cancelledKeys.insert(key)
+                let proc = activeProcesses[key]
+                stateLock.unlock()
+                proc?.terminate()
+                workQueue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    self?.stageCLISync(
+                        cliId: cliId,
+                        requestedTarget: requestedTarget,
+                        invokedAs: invokedAs,
+                        callerPid: callerPid,
+                        onProgress: onProgress,
+                        completion: completion
+                    )
+                }
+                return
+            }
+            syncWaiters[waiterKey, default: []].append(SyncWaiter(
+                onProgress: onProgress ?? { _ in },
+                onComplete: { ok, payload in
+                    if ok, let exec = resolveStagedExecPath(nvmeRuntimeRoot: nvmeRuntimeRoot) {
+                        var patched = payload
+                        patched["execPath"] = exec
+                        completion(true, patched)
+                    } else {
+                        completion(ok, payload)
+                    }
+                }
+            ))
+            stateLock.unlock()
+            return
+        }
+        inFlight.insert(key)
+        syncWaiters[waiterKey, default: []].append(SyncWaiter(onProgress: onProgress ?? { _ in }, onComplete: completion))
+        stateLock.unlock()
+        clearCancelled(key)
+
+        // Verify external volume is genuinely mounted
+        let requiredExternalPaths = ([cli.runtimeSourceDir, cli.stagingMode == "dataOnly" ? nil : (effectiveLogicalTarget as NSString).resolvingSymlinksInPath].compactMap { $0 }
+            + cli.dataDirs.map(\.coldPath)).filter { DriveManager.isExternalPath($0) }
+        for extPath in requiredExternalPaths {
+            if !DriveManager.isVolumeMounted(for: extPath) {
+                stateLock.lock()
+                inFlight.remove(key)
+                stateLock.unlock()
+                let msg = unavailableDriveMessage(for: extPath, itemName: cli.name)
+                log("Cannot stage CLI \(cli.name): \(msg.title)")
+                completeSyncWaiters(key: waiterKey, ok: false, payload: ["ok": false, "error": "\(msg.title). \(msg.detail)"])
+                return
+            }
+        }
+
+        setCLIStatus(cli.id, .staging(detail: "Loading…"))
+        upsertTransfer(ActiveTransfer(
+            id: key,
+            title: "Starting \(cli.name)",
+            subtitle: "Loading from \(cli.driveName) to Mac SSD…",
+            detail: "",
+            progress: nil,
+            speedBytesPerSec: 0,
+            iconPath: nil,
+            isCancellable: true
+        ))
+        notifySyncProgress(key: waiterKey, message: "Loading \(cli.name) from \(cli.driveName) to Mac SSD…")
+
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            var completedOK = false
+            var completionPayload: [String: Any] = ["ok": false, "error": "Failed loading \(cli.name) to Mac SSD"]
+            defer {
+                self.stateLock.lock()
+                self.inFlight.remove(key)
+                self.stateLock.unlock()
+                self.removeTransfer(id: key)
+                self.completeSyncWaiters(key: waiterKey, ok: completedOK, payload: completionPayload)
+                self.refreshDiskSpace()
+            }
+
+            let t0 = Date()
+            self.log("Staging CLI \(cli.name) (\(cli.stagingMode)) to Mac SSD...")
+
+            let makeProgress: (String) -> (ArchiveTransfer.ProgressUpdate) -> Void = { [weak self] sub in
+                return { [weak self] upd in
+                    guard let self else { return }
+                    let pct = upd.fraction.map { "\(Int($0 * 100))%" } ?? ""
+                    self.setCLIStatus(cli.id, .staging(detail: pct.isEmpty ? "Loading…" : "Loading \(pct)"))
+                    self.upsertTransfer(ActiveTransfer(
+                        id: key,
+                        title: "Starting \(cli.name)",
+                        subtitle: sub,
+                        detail: upd.detailText,
+                        progress: upd.fraction,
+                        speedBytesPerSec: upd.speedBytesPerSec,
+                        iconPath: nil,
+                        isCancellable: true
+                    ))
+                    self.notifySyncProgress(key: waiterKey, message: "\(sub) \(upd.detailText)")
+                }
+            }
+
+            var srcMTime: TimeInterval = 0
+            var srcSize: Int64 = 0
+            var stagedSymlinkRuntime = false
+            var shouldWarmRuntimeSidecar: String? = nil
+            var shouldWarmFileSidecar: (src: String, size: Int64, mtime: TimeInterval)? = nil
+            var shouldWarmDataSidecars: [(coldPath: String, localPath: String)] = []
+
+            // 1. Stage runtime binary or bundle directory
+            switch cli.stagingMode {
+            case "dataOnly":
+                break
+
+            case "singleFile":
+                let realSrc = (effectiveLogicalTarget as NSString).resolvingSymlinksInPath
+                guard fm.fileExists(atPath: realSrc) else {
+                    completionPayload = ["ok": false, "error": "\(cli.name) binary not found at \(realSrc)"]
+                    self.setCLIStatus(cli.id, .error(message: "Missing binary"))
+                    return
+                }
+                var st = stat()
+                if stat(realSrc, &st) == 0 {
+                    srcMTime = TimeInterval(st.st_mtimespec.tv_sec)
+                    srcSize = Int64(st.st_size)
+                }
+                let dstBin = "\(nvmeRuntimeRoot)/\((effectiveLogicalTarget as NSString).lastPathComponent)"
+                var needCopy = true
+                var dstSt = stat()
+                if stat(dstBin, &dstSt) == 0,
+                   Int64(dstSt.st_size) == srcSize,
+                   TimeInterval(dstSt.st_mtimespec.tv_sec) == srcMTime {
+                    needCopy = false
+                }
+                if needCopy {
+                    try? fm.createDirectory(atPath: nvmeRuntimeRoot, withIntermediateDirectories: true)
+                    let ok: Bool
+                    if srcSize >= 32 * 1024 * 1024 && self.isFastFileSidecarFresh(for: realSrc, size: srcSize, mtime: srcMTime) {
+                        ok = ArchiveTransfer.extractArchiveStreaming(
+                            aarPath: self.fastSidecarPaths(for: realSrc).aar,
+                            to: nvmeRuntimeRoot,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: makeProgress("Loading \(cli.name) binary…"),
+                            log: { self.log($0) }
+                        )
+                    } else {
+                        ok = ArchiveTransfer.copySingleFile(
+                            from: realSrc,
+                            to: dstBin,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: makeProgress("Loading \(cli.name) binary…"),
+                            log: { self.log($0) }
+                        )
+                        if ok && srcSize >= 32 * 1024 * 1024 {
+                            shouldWarmFileSidecar = (realSrc, srcSize, srcMTime)
+                        }
+                    }
+                    guard ok else {
+                        self.setCLIStatus(cli.id, .offloaded)
+                        return
+                    }
+                }
+
+            case "bundleDir":
+                guard let srcDir = cli.runtimeSourceDir, fm.fileExists(atPath: srcDir) else {
+                    completionPayload = ["ok": false, "error": "\(cli.name) runtime folder missing"]
+                    self.setCLIStatus(cli.id, .error(message: "Missing runtime"))
+                    return
+                }
+                var st = stat()
+                if stat(srcDir, &st) == 0 { srcMTime = TimeInterval(st.st_mtimespec.tv_sec) }
+                let existingExec = resolveStagedExecPath(nvmeRuntimeRoot: nvmeRuntimeRoot)
+                if existingExec == nil || persisted?.sourceMTime != srcMTime {
+                    let ok: Bool
+                    if self.isFastSidecarFresh(for: srcDir) {
+                        ok = ArchiveTransfer.extractArchiveStreaming(
+                            aarPath: self.fastSidecarPaths(for: srcDir).aar,
+                            to: nvmeRuntimeRoot,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: makeProgress("Loading \(cli.name) bundle…"),
+                            log: { self.log($0) }
+                        )
+                    } else {
+                        let expBytes = DriveManager.cachedSize(for: srcDir) ?? cli.estimatedBytes
+                        ok = ArchiveTransfer.copyDirectory(
+                            from: srcDir,
+                            to: nvmeRuntimeRoot,
+                            deleteExtra: true,
+                            excludeCaches: false,
+                            expectedTotalBytes: expBytes,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: makeProgress("Loading \(cli.name) bundle…"),
+                            log: { self.log($0) }
+                        )
+                        if ok {
+                            shouldWarmRuntimeSidecar = srcDir
+                        }
+                    }
+                    guard ok else {
+                        ArchiveTransfer.forceRemove(nvmeRuntimeRoot)
+                        self.setCLIStatus(cli.id, .offloaded)
+                        return
+                    }
+                }
+
+            case "symlinkDir":
+                guard let srcDir = cli.runtimeSourceDir, let symPath = cli.runtimeSymlinkPath, fm.fileExists(atPath: srcDir) else {
+                    completionPayload = ["ok": false, "error": "\(cli.name) folder missing on \(cli.driveName)"]
+                    self.setCLIStatus(cli.id, .error(message: "Missing folder"))
+                    return
+                }
+                let curDest = try? fm.destinationOfSymbolicLink(atPath: symPath)
+                if curDest != nvmeRuntimeRoot || !fm.fileExists(atPath: nvmeRuntimeRoot) {
+                    let ok: Bool
+                    if self.isFastSidecarFresh(for: srcDir) {
+                        ok = ArchiveTransfer.extractArchiveStreaming(
+                            aarPath: self.fastSidecarPaths(for: srcDir).aar,
+                            to: nvmeRuntimeRoot,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: makeProgress("Loading \(cli.name)…"),
+                            log: { self.log($0) }
+                        )
+                    } else {
+                        let expBytes = DriveManager.cachedSize(for: srcDir) ?? cli.estimatedBytes
+                        ok = ArchiveTransfer.copyDirectory(
+                            from: srcDir,
+                            to: nvmeRuntimeRoot,
+                            deleteExtra: true,
+                            excludeCaches: false,
+                            expectedTotalBytes: expBytes,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: makeProgress("Loading \(cli.name)…"),
+                            log: { self.log($0) }
+                        )
+                    }
+                    guard ok else {
+                        ArchiveTransfer.forceRemove(nvmeRuntimeRoot)
+                        self.setCLIStatus(cli.id, .offloaded)
+                        return
+                    }
+                    guard ArchiveTransfer.atomicSymlink(target: nvmeRuntimeRoot, at: symPath) else {
+                        ArchiveTransfer.forceRemove(nvmeRuntimeRoot)
+                        self.setCLIStatus(cli.id, .error(message: "Link failed"))
+                        return
+                    }
+                }
+                stagedSymlinkRuntime = true
+
+            default:
+                break
+            }
+
+            // 2. Stage linked data dirs (reuses ManagedApp .aar if shared like dot-cursor, or fast sidecar .aar for live CLI dotdirs!)
+            var stagedSlugs: [String] = []
+            if cli.stageDataDirs && !cli.dataDirs.isEmpty {
+                for dd in cli.dataDirs {
+                    if self.isCancelled(key) {
+                        self.setCLIStatus(cli.id, .offloaded)
+                        return
+                    }
+                    let localDataPath = "\(self.dataStagingDir)/\(dd.slug)"
+                    let curDest = try? fm.destinationOfSymbolicLink(atPath: dd.symlinkPath)
+                    if curDest == localDataPath && fm.fileExists(atPath: localDataPath) {
+                        stagedSlugs.append(dd.slug)
+                        continue
+                    }
+                    if curDest == nil && self.isRealDirectory(dd.symlinkPath) {
+                        stagedSlugs.append(dd.slug)
+                        continue
+                    }
+
+                    let managedAAR = self.archivePath(for: dd.coldPath)
+                    let sub = "Loading \(dd.label)…"
+                    let ok: Bool
+                    if fm.fileExists(atPath: managedAAR) {
+                        ok = ArchiveTransfer.extractArchiveStreaming(
+                            aarPath: managedAAR,
+                            to: localDataPath,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: makeProgress(sub),
+                            log: { self.log($0) }
+                        )
+                        // Merge any stray files written directly into placeholder coldPath while offloaded
+                        if ok, let stray = try? fm.contentsOfDirectory(atPath: dd.coldPath), !stray.isEmpty {
+                            _ = ArchiveTransfer.copyDirectory(
+                                from: dd.coldPath,
+                                to: localDataPath,
+                                deleteExtra: false,
+                                excludeCaches: false,
+                                expectedTotalBytes: 0,
+                                registerProcess: { self.registerProcess($0, forKey: key) },
+                                unregisterProcess: { self.unregisterProcess(forKey: key) },
+                                isCancelled: { self.isCancelled(key) },
+                                onProgress: nil,
+                                log: { self.log($0) }
+                            )
+                        }
+                    } else if self.isFastSidecarFresh(for: dd.coldPath) {
+                        ok = ArchiveTransfer.extractArchiveStreaming(
+                            aarPath: self.fastSidecarPaths(for: dd.coldPath).aar,
+                            to: localDataPath,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: makeProgress(sub),
+                            log: { self.log($0) }
+                        )
+                    } else if fm.fileExists(atPath: dd.coldPath) {
+                        let expBytes = DriveManager.cachedSize(for: dd.coldPath) ?? 0
+                        ok = ArchiveTransfer.copyDirectory(
+                            from: dd.coldPath,
+                            to: localDataPath,
+                            deleteExtra: true,
+                            excludeCaches: false,
+                            expectedTotalBytes: expBytes,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: makeProgress(sub),
+                            log: { self.log($0) }
+                        )
+                        if ok {
+                            shouldWarmDataSidecars.append((dd.coldPath, localDataPath))
+                        }
+                    } else {
+                        ok = false
+                    }
+
+                    guard ok else {
+                        ArchiveTransfer.forceRemove(localDataPath)
+                        if self.isCancelled(key) {
+                            self.setCLIStatus(cli.id, .offloaded)
+                            return
+                        }
+                        continue
+                    }
+
+                    if ArchiveTransfer.atomicSymlink(target: localDataPath, at: dd.symlinkPath) {
+                        stagedSlugs.append(dd.slug)
+                    }
+                }
+            }
+
+            guard let execPath = resolveStagedExecPath(nvmeRuntimeRoot: nvmeRuntimeRoot) else {
+                completionPayload = ["ok": false, "error": "Could not locate staged executable for \(cli.name)"]
+                self.setCLIStatus(cli.id, .error(message: "Exec missing"))
+                return
+            }
+
+            self.stateLock.lock()
+            self.persistedState.stagedCLIs[cli.id] = PersistedCLIState(
+                cliId: cli.id,
+                isStagedOnNVMe: true,
+                stagedRuntimePath: cli.stagingMode == "dataOnly" ? nil : nvmeRuntimeRoot,
+                stagedExecPath: execPath,
+                sourceMTime: srcMTime,
+                sourceSize: srcSize,
+                stagedDataSlugs: stagedSlugs,
+                stagedSymlinkRuntime: stagedSymlinkRuntime,
+                lastStagedAt: Date()
+            )
+            self.stateLock.unlock()
+            self.saveState()
+
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(t0))
+            self.log("Loaded CLI \(cli.name) to Mac SSD in \(elapsed)s (data dirs: \(stagedSlugs.count))")
+            self.setCLIStatus(cli.id, cli.pinnedToNVMe ? .pinnedOnNVMe : .activeOnNVMe)
+
+            completedOK = true
+            completionPayload = ["ok": true, "execPath": execPath]
+
+            // Asynchronously build fast sequential sidecar archives from NVMe so future cold launches take ~3s!
+            if let warmFile = shouldWarmFileSidecar {
+                self.stubUpgradeQueue.async { [weak self] in
+                    guard let self else { return }
+                    let sidecar = self.fastSidecarPaths(for: warmFile.src)
+                    if ArchiveTransfer.packArchive(
+                        srcDir: nvmeRuntimeRoot,
+                        to: sidecar.aar,
+                        compression: self.compressionMode,
+                        excludeCaches: false,
+                        registerProcess: { _ in },
+                        unregisterProcess: {},
+                        isCancelled: { false },
+                        onProgress: nil,
+                        log: { self.log($0) }
+                    ) {
+                        self.saveFastFileSidecarMeta(for: warmFile.src, size: warmFile.size, mtime: warmFile.mtime)
+                        self.log("Cached fast sequential archive for \(cli.name) binary")
+                    }
+                }
+            }
+            if let warmSrc = shouldWarmRuntimeSidecar {
+                self.stubUpgradeQueue.async { [weak self] in
+                    guard let self else { return }
+                    let sidecar = self.fastSidecarPaths(for: warmSrc)
+                    if ArchiveTransfer.packArchive(
+                        srcDir: nvmeRuntimeRoot,
+                        to: sidecar.aar,
+                        compression: self.compressionMode,
+                        excludeCaches: false,
+                        registerProcess: { _ in },
+                        unregisterProcess: {},
+                        isCancelled: { false },
+                        onProgress: nil,
+                        log: { self.log($0) }
+                    ) {
+                        self.saveFastSidecarMeta(for: warmSrc)
+                        self.log("Cached fast sequential archive for \(cli.name) runtime bundle")
+                    }
+                }
+            }
+            for item in shouldWarmDataSidecars {
+                self.stubUpgradeQueue.async { [weak self] in
+                    guard let self, FileManager.default.fileExists(atPath: item.localPath) else { return }
+                    let sidecar = self.fastSidecarPaths(for: item.coldPath)
+                    if !self.isFastSidecarFresh(for: item.coldPath),
+                       ArchiveTransfer.packArchive(
+                        srcDir: item.localPath,
+                        to: sidecar.aar,
+                        compression: self.compressionMode,
+                        excludeCaches: false,
+                        registerProcess: { _ in },
+                        unregisterProcess: {},
+                        isCancelled: { false },
+                        onProgress: nil,
+                        log: { self.log($0) }
+                       ) {
+                        self.saveFastSidecarMeta(for: item.coldPath)
+                        self.log("Cached fast sequential archive for \(cli.name) data")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stages ANY arbitrary external executable binary (invoked via `appstage-exec --run <path>`) to Mac SSD.
+    func stageArbitraryExecutableSync(
+        rawPath: String,
+        callerPid: Int32?,
+        onProgress: ((String) -> Void)?,
+        completion: @escaping (Bool, [String: Any]) -> Void
+    ) {
+        let fm = FileManager.default
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let realPath = (expanded as NSString).resolvingSymlinksInPath
+
+        // If it matches an existing ManagedCLIApp, delegate straight to stageCLISync!
+        if let matchedCLI = cliApps.first(where: { cli in
+            cli.shimPaths.contains(expanded)
+                || (cli.sourceExecutablePath as NSString).resolvingSymlinksInPath == realPath
+                || cli.shimTargets.values.contains(where: { ($0 as NSString).resolvingSymlinksInPath == realPath })
+        }) {
+            stageCLISync(
+                cliId: matchedCLI.id,
+                requestedTarget: expanded,
+                invokedAs: (expanded as NSString).lastPathComponent,
+                callerPid: callerPid,
+                onProgress: onProgress,
+                completion: completion
+            )
+            return
+        }
+
+        // Already on internal NVMe SSD -> execute directly!
+        guard DriveManager.isExternalPath(realPath) else {
+            if fm.isExecutableFile(atPath: expanded) {
+                completion(true, ["ok": true, "execPath": expanded])
+            } else {
+                completion(false, ["ok": false, "error": "Not executable: \(expanded)"])
+            }
+            return
+        }
+
+        guard DriveManager.isVolumeMounted(for: realPath), fm.isExecutableFile(atPath: realPath) else {
+            let msg = unavailableDriveMessage(for: realPath, itemName: (realPath as NSString).lastPathComponent)
+            completion(false, ["ok": false, "error": "\(msg.title). \(msg.detail)"])
+            return
+        }
+
+        let rel = String(realPath.dropFirst("/Volumes/".count))
+        let nvmePath = "\(filesStagingDir)/\(rel)"
+        let key = "exec:\(realPath)"
+
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            var srcSt = stat()
+            var dstSt = stat()
+            let needCopy: Bool
+            if stat(realPath, &srcSt) == 0, stat(nvmePath, &dstSt) == 0,
+               srcSt.st_size == dstSt.st_size,
+               srcSt.st_mtimespec.tv_sec == dstSt.st_mtimespec.tv_sec {
+                needCopy = false
+            } else {
+                needCopy = true
+            }
+
+            if needCopy {
+                onProgress?("Loading \((realPath as NSString).lastPathComponent) to Mac SSD…")
+                let ok = ArchiveTransfer.copySingleFile(
+                    from: realPath,
+                    to: nvmePath,
+                    registerProcess: { self.registerProcess($0, forKey: key) },
+                    unregisterProcess: { self.unregisterProcess(forKey: key) },
+                    isCancelled: { self.isCancelled(key) },
+                    onProgress: { upd in
+                        onProgress?("Loading \((realPath as NSString).lastPathComponent)… \(upd.detailText)")
+                    },
+                    log: { self.log($0) }
+                )
+                guard ok else {
+                    completion(false, ["ok": false, "error": "Failed copying \(realPath) to Mac SSD"])
+                    return
+                }
+            }
+
+            let origMTime = TimeInterval(srcSt.st_mtimespec.tv_sec)
+            let rec = StagedFileRecord(
+                displayName: (realPath as NSString).lastPathComponent,
+                coldPath: realPath,
+                nvmePath: nvmePath,
+                symlinkPath: nil,
+                isDirectory: false,
+                sizeBytes: Int64(srcSt.st_size),
+                originalMTime: origMTime,
+                stagedAt: Date(),
+                idleChecksWithoutUsers: 0
+            )
+            self.stateLock.lock()
+            self.persistedState.stagedFiles[nvmePath] = rec
+            self.stateLock.unlock()
+            self.saveState()
+            completion(true, ["ok": true, "execPath": nvmePath])
+        }
+    }
+
+    func offloadCLI(cliId: String, force: Bool = false) {
+        guard let cli = cliApps.first(where: { $0.id == cliId }) else { return }
+        if cli.pinnedToNVMe && !force { return }
+        if isCLIRunning(cli) { return }
+
+        let key = "cli:\(cli.id)"
+        let fm = FileManager.default
+        let nvmeRuntimeRoot = "\(cliStagingDir)/\(cli.id)/runtime"
+
+        stateLock.lock()
+        let persisted = persistedState.stagedCLIs[cli.id]
+        if inFlight.contains(key) {
+            stateLock.unlock()
+            return
+        }
+        let hasStagedRuntime = fm.fileExists(atPath: nvmeRuntimeRoot) || (persisted?.isStagedOnNVMe == true)
+        let hasStagedData = cli.dataDirs.contains { dd in
+            let localData = "\(dataStagingDir)/\(dd.slug)"
+            let dest = try? fm.destinationOfSymbolicLink(atPath: dd.symlinkPath)
+            return dest == localData || fm.fileExists(atPath: localData)
+        }
+        if !hasStagedRuntime && !hasStagedData {
+            stateLock.unlock()
+            setCLIStatus(cli.id, .offloaded)
+            return
+        }
+        inFlight.insert(key)
+        offloadingKeys.insert(key)
+        stateLock.unlock()
+        clearCancelled(key)
+
+        // Ensure target external drive is genuinely mounted before syncing back
+        let extTargets = ([cli.runtimeSourceDir].compactMap { $0 } + cli.dataDirs.map(\.coldPath))
+            .filter { DriveManager.isExternalPath($0) }
+        for ext in extTargets where !DriveManager.isVolumeMounted(for: ext) {
+            stateLock.lock()
+            inFlight.remove(key)
+            offloadingKeys.remove(key)
+            stateLock.unlock()
+            log("Delaying CLI offload of \(cli.name): external drive not mounted")
+            return
+        }
+
+        setCLIStatus(cli.id, .offloading(detail: "Saving…"))
+        upsertTransfer(ActiveTransfer(
+            id: key,
+            title: "Freeing Space: \(cli.name)",
+            subtitle: "Syncing back to \(cli.driveName)…",
+            detail: "",
+            progress: nil,
+            speedBytesPerSec: 0,
+            iconPath: nil,
+            isCancellable: false
+        ))
+
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateLock.lock()
+                self.inFlight.remove(key)
+                self.offloadingKeys.remove(key)
+                self.stateLock.unlock()
+                self.removeTransfer(id: key)
+                self.refreshDiskSpace()
+            }
+
+            let t0 = Date()
+            self.log("Offloading CLI \(cli.name) back to \(cli.driveName)...")
+
+            if self.isCLIRunning(cli) || self.isCancelled(key) {
+                self.setCLIStatus(cli.id, .activeOnNVMe)
+                return
+            }
+
+            // 1. Sync & offload symlinkDir runtime (keeps cold dir 100% live + builds fast sequential sidecar .aar!)
+            if cli.stagingMode == "symlinkDir",
+               let srcDir = cli.runtimeSourceDir,
+               let symPath = cli.runtimeSymlinkPath,
+               fm.fileExists(atPath: nvmeRuntimeRoot) {
+                let synced = ArchiveTransfer.copyDirectory(
+                    from: nvmeRuntimeRoot,
+                    to: srcDir,
+                    deleteExtra: true,
+                    excludeCaches: false,
+                    expectedTotalBytes: 0,
+                    registerProcess: { self.registerProcess($0, forKey: key) },
+                    unregisterProcess: { self.unregisterProcess(forKey: key) },
+                    isCancelled: { self.isCancelled(key) },
+                    onProgress: nil,
+                    log: { self.log($0) }
+                )
+                guard synced, !self.isCancelled(key), !self.isCLIRunning(cli) else {
+                    self.setCLIStatus(cli.id, .activeOnNVMe)
+                    return
+                }
+                let sidecar = self.fastSidecarPaths(for: srcDir)
+                if ArchiveTransfer.packArchive(
+                    srcDir: nvmeRuntimeRoot,
+                    to: sidecar.aar,
+                    compression: self.compressionMode,
+                    excludeCaches: false,
+                    registerProcess: { self.registerProcess($0, forKey: key) },
+                    unregisterProcess: { self.unregisterProcess(forKey: key) },
+                    isCancelled: { self.isCancelled(key) },
+                    onProgress: nil,
+                    log: { self.log($0) }
+                ) {
+                    self.saveFastSidecarMeta(for: srcDir)
+                }
+                if self.isCancelled(key) || self.isCLIRunning(cli) {
+                    self.setCLIStatus(cli.id, .activeOnNVMe)
+                    return
+                }
+                if ArchiveTransfer.atomicSymlink(target: srcDir, at: symPath) {
+                    ArchiveTransfer.forceRemove(nvmeRuntimeRoot)
+                }
+            } else if cli.stagingMode == "singleFile" || cli.stagingMode == "bundleDir" {
+                if !self.isCancelled(key) && !self.isCLIRunning(cli) {
+                    ArchiveTransfer.forceRemove(nvmeRuntimeRoot)
+                }
+            }
+
+            // 2. Sync & offload linked data dirs (respecting shared leases like ~/.cursor with Cursor.app!)
+            for dd in cli.dataDirs {
+                if self.isCancelled(key) || self.isCLIRunning(cli) {
+                    self.setCLIStatus(cli.id, .activeOnNVMe)
+                    return
+                }
+                if self.isSharedDataDirInUse(dd, excludingCLI: cli.id) {
+                    self.log("Keeping shared data dir \(dd.label) on Mac SSD (used by another app)")
+                    continue
+                }
+                let localDataPath = "\(self.dataStagingDir)/\(dd.slug)"
+                let curDest = try? fm.destinationOfSymbolicLink(atPath: dd.symlinkPath)
+                guard curDest == localDataPath || fm.fileExists(atPath: localDataPath) else { continue }
+
+                let managedAAR = self.archivePath(for: dd.coldPath)
+                if fm.fileExists(atPath: managedAAR) {
+                    // Shared ManagedApp .aar format (e.g. dot-cursor.aar)
+                    let ok = ArchiveTransfer.packArchive(
+                        srcDir: localDataPath,
+                        to: managedAAR,
+                        compression: self.compressionMode,
+                        excludeCaches: self.excludeDisposableCaches,
+                        registerProcess: { self.registerProcess($0, forKey: key) },
+                        unregisterProcess: { self.unregisterProcess(forKey: key) },
+                        isCancelled: { self.isCancelled(key) },
+                        onProgress: nil,
+                        log: { self.log($0) }
+                    )
+                    guard ok, !self.isCancelled(key), !self.isCLIRunning(cli) else {
+                        self.setCLIStatus(cli.id, .activeOnNVMe)
+                        return
+                    }
+                    try? fm.createDirectory(atPath: dd.coldPath, withIntermediateDirectories: true)
+                    if ArchiveTransfer.atomicSymlink(target: dd.coldPath, at: dd.symlinkPath) {
+                        ArchiveTransfer.forceRemove(localDataPath)
+                    }
+                } else {
+                    // Live external CLI data folder: rsync back so coldPath stays 100% readable when idle + build fast sidecar .aar!
+                    let synced = ArchiveTransfer.copyDirectory(
+                        from: localDataPath,
+                        to: dd.coldPath,
+                        deleteExtra: true,
+                        excludeCaches: false,
+                        expectedTotalBytes: 0,
+                        registerProcess: { self.registerProcess($0, forKey: key) },
+                        unregisterProcess: { self.unregisterProcess(forKey: key) },
+                        isCancelled: { self.isCancelled(key) },
+                        onProgress: nil,
+                        log: { self.log($0) }
+                    )
+                    guard synced, !self.isCancelled(key), !self.isCLIRunning(cli) else {
+                        self.setCLIStatus(cli.id, .activeOnNVMe)
+                        return
+                    }
+                    let sidecar = self.fastSidecarPaths(for: dd.coldPath)
+                    if ArchiveTransfer.packArchive(
+                        srcDir: localDataPath,
+                        to: sidecar.aar,
+                        compression: self.compressionMode,
+                        excludeCaches: false,
+                        registerProcess: { self.registerProcess($0, forKey: key) },
+                        unregisterProcess: { self.unregisterProcess(forKey: key) },
+                        isCancelled: { self.isCancelled(key) },
+                        onProgress: nil,
+                        log: { self.log($0) }
+                    ) {
+                        self.saveFastSidecarMeta(for: dd.coldPath)
+                    }
+                    if self.isCancelled(key) || self.isCLIRunning(cli) {
+                        self.setCLIStatus(cli.id, .activeOnNVMe)
+                        return
+                    }
+                    if ArchiveTransfer.atomicSymlink(target: dd.coldPath, at: dd.symlinkPath) {
+                        ArchiveTransfer.forceRemove(localDataPath)
+                    }
+                }
+            }
+
+            self.stateLock.lock()
+            self.persistedState.stagedCLIs.removeValue(forKey: cli.id)
+            self.stateLock.unlock()
+            self.saveState()
+
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(t0))
+            self.log("Offloaded CLI \(cli.name) back to \(cli.driveName) in \(elapsed)s")
+            self.setCLIStatus(cli.id, .offloaded)
+        }
+    }
+
+    func reconcileStagedCLIs() {
+        let currentCLIs = cliApps
+        guard !currentCLIs.isEmpty else { return }
+
+        for cli in currentCLIs {
+            if cli.pinnedToNVMe { continue }
+            if cliGraceTimers[cli.id] != nil { continue }
+
+            let key = "cli:\(cli.id)"
+            stateLock.lock()
+            let busy = inFlight.contains(key)
+            let stagedRec = persistedState.stagedCLIs[cli.id]
+            stateLock.unlock()
+            if busy { continue }
+
+            let nvmeRuntime = "\(cliStagingDir)/\(cli.id)/runtime"
+            let hasStaged = (stagedRec?.isStagedOnNVMe == true) || FileManager.default.fileExists(atPath: nvmeRuntime)
+            guard hasStaged else { continue }
+
+            if isCLIRunning(cli) {
+                setCLIStatus(cli.id, .activeOnNVMe)
+            } else if cli.autoOffload {
+                scheduleCLIGraceOffload(for: cli)
+            }
+        }
+    }
+
+    // MARK: - Unix Domain Socket Server (Concurrent Sync + Async NDJSON Protocol)
+
+    private func sendJSONLine(_ dict: [String: Any], to fd: Int32) {
+        guard var data = try? JSONSerialization.data(withJSONObject: dict) else { return }
+        data.append(0x0A)
+        data.withUnsafeBytes { raw in
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.write(fd, raw.baseAddress!.advanced(by: sent), raw.count - sent)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return
+                }
+                sent += n
+            }
+        }
+    }
 
     private func startUnixSocketServer() {
         unlink(socketPath)
@@ -3884,7 +5396,7 @@ final class StageEngine: ObservableObject {
         let bindRC = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
         }
-        guard bindRC == 0, listen(fd, 16) == 0 else {
+        guard bindRC == 0, listen(fd, 64) == 0 else {
             close(fd)
             return
         }
@@ -3896,28 +5408,163 @@ final class StageEngine: ObservableObject {
             while let self, self.serverSocketFD >= 0 {
                 let clientFD = accept(self.serverSocketFD, nil, nil)
                 if clientFD < 0 { continue }
-                self.handleClient(fd: clientFD)
+                var noSigPipe: Int32 = 1
+                setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                self.socketClientQueue.async { [weak self] in
+                    self?.handleClient(fd: clientFD)
+                }
             }
         }
     }
 
     private func handleClient(fd: Int32) {
-        defer { close(fd) }
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
             let n = read(fd, &chunk, chunk.count)
-            if n <= 0 { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
             buffer.append(contentsOf: chunk[0..<n])
             if buffer.contains(0x0A) { break }
         }
-        guard let req = try? JSONDecoder().decode(StubRequest.self, from: buffer) else { return }
+        guard let req = try? JSONDecoder().decode(StubRequest.self, from: buffer) else {
+            close(fd)
+            return
+        }
+
         switch req.action {
         case "launch":
+            defer { close(fd) }
             if let appName = req.app {
-                stageAndLaunch(appFileName: appName, urls: req.urls ?? [])
+                stageAndLaunch(appFileName: appName, urls: req.urls ?? [], args: req.args ?? [], launchApp: true)
             }
+
+        case "stage-app-sync":
+            guard let appName = req.app else {
+                sendJSONLine(["ok": false, "error": "Missing app name"], to: fd)
+                close(fd)
+                return
+            }
+            let sem = DispatchSemaphore(value: 0)
+            var finalPayload: [String: Any] = ["ok": false, "error": "Timeout"]
+            stageAndLaunch(
+                appFileName: appName,
+                urls: req.urls ?? [],
+                args: req.args ?? [],
+                launchApp: req.launch ?? false,
+                callerPid: req.callerPid,
+                onProgress: { [weak self] msg in
+                    self?.sendJSONLine(["status": "progress", "message": msg], to: fd)
+                },
+                completion: { _, payload in
+                    finalPayload = payload
+                    sem.signal()
+                }
+            )
+            sem.wait()
+            sendJSONLine(finalPayload, to: fd)
+            close(fd)
+
+        case "stage-cli-sync":
+            guard let cliId = req.cliId else {
+                sendJSONLine(["ok": false, "error": "Missing cliId"], to: fd)
+                close(fd)
+                return
+            }
+            let sem = DispatchSemaphore(value: 0)
+            var finalPayload: [String: Any] = ["ok": false, "error": "Failed staging CLI"]
+            stageCLISync(
+                cliId: cliId,
+                requestedTarget: req.path,
+                invokedAs: req.invokedAs,
+                callerPid: req.callerPid,
+                probeOnly: req.probeOnly ?? false,
+                onProgress: { [weak self] msg in
+                    self?.sendJSONLine(["status": "progress", "message": msg], to: fd)
+                },
+                completion: { _, payload in
+                    finalPayload = payload
+                    sem.signal()
+                }
+            )
+            sem.wait()
+            sendJSONLine(finalPayload, to: fd)
+            close(fd)
+
+        case "stage-exec-sync":
+            guard let targetPath = req.path else {
+                sendJSONLine(["ok": false, "error": "Missing path"], to: fd)
+                close(fd)
+                return
+            }
+            let sem = DispatchSemaphore(value: 0)
+            var finalPayload: [String: Any] = ["ok": false, "error": "Failed staging executable"]
+            stageArbitraryExecutableSync(
+                rawPath: targetPath,
+                callerPid: req.callerPid,
+                onProgress: { [weak self] msg in
+                    self?.sendJSONLine(["status": "progress", "message": msg], to: fd)
+                },
+                completion: { _, payload in
+                    finalPayload = payload
+                    sem.signal()
+                }
+            )
+            sem.wait()
+            sendJSONLine(finalPayload, to: fd)
+            close(fd)
+
+        case "sync-clis":
+            let sem = DispatchSemaphore(value: 0)
+            var count = 0
+            var updated = 0
+            refreshAndSyncCLIToolsAsync { c, u in
+                count = c
+                updated = u
+                sem.signal()
+            }
+            sem.wait()
+            sendJSONLine([
+                "ok": true,
+                "cliCount": count,
+                "shimsUpdated": updated,
+                "message": "Synced \(count) external CLI tools (\(updated) shims updated)."
+            ], to: fd)
+            close(fd)
+
+        case "status":
+            let activeAppNames = apps.filter {
+                FileManager.default.fileExists(atPath: $0.activeAppPath) && !isStubBundle(at: $0.activeAppPath)
+            }.map(\.name)
+            stateLock.lock()
+            let activeCLIs = Array(persistedState.stagedCLIs.keys).sorted()
+            let activeFiles = Array(persistedState.stagedFiles.values).map(\.displayName).sorted()
+            stateLock.unlock()
+            let cliSummary = cliApps.map { cli -> [String: Any] in
+                [
+                    "id": cli.id,
+                    "name": cli.name,
+                    "commands": cli.commands,
+                    "mode": cli.stagingMode,
+                    "drive": cli.driveName,
+                    "status": (cliStatuses[cli.id] ?? .offloaded).label
+                ]
+            }
+            sendJSONLine([
+                "ok": true,
+                "version": "2.1.0",
+                "activeApps": activeAppNames,
+                "activeCLIs": activeCLIs,
+                "stagedFiles": activeFiles,
+                "cliTools": cliSummary
+            ], to: fd)
+            close(fd)
+
         case "stage-path":
+            defer { close(fd) }
             let shouldOpen = req.openAfterStage ?? true
             if let p = req.path {
                 stageAndOpenAnyPath(p, openAfterStage: shouldOpen)
@@ -3925,18 +5572,28 @@ final class StageEngine: ObservableObject {
             for u in (req.urls ?? []) {
                 stageAndOpenAnyPath(u, openAfterStage: shouldOpen)
             }
+
         case "offload":
+            defer { close(fd) }
             if let appName = req.app {
                 offloadApp(appFileName: appName, force: true)
             }
+            if let cliId = req.cliId {
+                offloadCLI(cliId: cliId, force: true)
+            }
+
         case "offload-all":
+            defer { close(fd) }
             offloadAllIdle()
+
         case "open-ui":
+            defer { close(fd) }
             DispatchQueue.main.async {
                 AppWindowController.shared.showMainWindow()
             }
+
         default:
-            break
+            close(fd)
         }
     }
 }

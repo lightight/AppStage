@@ -7,6 +7,8 @@ import sys
 import time
 
 SOCK = os.path.expanduser("~/Library/Application Support/AppStage/appstage.sock")
+EXEC_BIN = "/Applications/AppStage.app/Contents/Resources/AppStageExec"
+
 
 def send_req(payload: dict) -> bool:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -18,6 +20,7 @@ def send_req(payload: dict) -> bool:
         return False
     finally:
         s.close()
+
 
 def ensure_daemon(background=True):
     if os.path.exists(SOCK):
@@ -31,8 +34,24 @@ def ensure_daemon(background=True):
         if os.path.exists(SOCK):
             return
 
+
+def exec_appstage_exec(args):
+    if not os.path.exists(EXEC_BIN):
+        print(f"Error: {EXEC_BIN} not found. Reinstall AppStage.", file=sys.stderr)
+        sys.exit(1)
+    os.execv(EXEC_BIN, [EXEC_BIN, *args])
+
+
 def main():
+    prog = os.path.basename(sys.argv[0])
     args = sys.argv[1:]
+
+    if prog == "nvme-run":
+        if not args or args[0] in ("-h", "--help"):
+            print("Usage: nvme-run <executable-or-app-on-external-drive> [args...]")
+            sys.exit(0)
+        exec_appstage_exec(["--run", *args])
+
     if not args or args[0] == "--ui":
         ensure_daemon(background=False)
         send_req({"action": "open-ui"})
@@ -41,10 +60,36 @@ def main():
     if args[0] in ("-h", "--help"):
         print("Usage:")
         print("  appstage                                  Open AppStage window")
+        print("  appstage run <binary-or-app> [args...]    Stage external binary/app to Mac SSD & run")
+        print("  appstage open <App.app> [args...]         Stage managed app to Mac SSD & launch")
+        print("  appstage cli sync                         Discover & refresh NVMe shims for external CLI tools")
+        print("  appstage status                           Show staged apps, CLIs, and files")
         print("  nvme-open <path-on-external-drive> [...]  Load to Mac SSD, open, auto-sync on close")
         print("  nvme-open --stage-only <path> [...]       Boost folder to Mac SSD without opening Finder")
-        print("  nvme-open --offload-all                   Sync & offload all idle apps & folders now")
+        print("  nvme-open --offload-all                   Sync & offload all idle apps, CLIs & folders now")
         sys.exit(0)
+
+    if args[0] == "run" and len(args) >= 2:
+        exec_appstage_exec(["--run", *args[1:]])
+
+    if args[0] == "open" and len(args) >= 2:
+        target = args[1]
+        if target.endswith(".app") and "/" not in target:
+            exec_appstage_exec(["--app", target, "--", *args[2:]])
+        exec_appstage_exec(["--run", target, *args[2:]])
+
+    if args[0] == "cli":
+        sub = args[1] if len(args) > 1 else "status"
+        if sub == "sync":
+            exec_appstage_exec(["--sync-clis"])
+        elif sub == "status":
+            exec_appstage_exec(["--status"])
+        else:
+            print("Usage: appstage cli [sync|status]", file=sys.stderr)
+            sys.exit(2)
+
+    if args[0] in ("status", "--status"):
+        exec_appstage_exec(["--status"])
 
     ensure_daemon(background=True)
 
@@ -64,6 +109,7 @@ def main():
     if not ok:
         print("Error: could not connect to AppStage daemon.", file=sys.stderr)
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

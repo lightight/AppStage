@@ -133,7 +133,45 @@ enum DriveManager {
     static func isVolumeMounted(for path: String) -> Bool {
         let root = volumeRoot(for: path)
         if root == "/" { return true }
-        return FileManager.default.fileExists(atPath: root)
+
+        var rootSt = stat()
+        var slashSt = stat()
+        guard stat("/", &slashSt) == 0, stat(root, &rootSt) == 0 else {
+            return false
+        }
+        // A stale/ghost directory in /Volumes sits on the root filesystem (same st_dev as "/")
+        guard rootSt.st_dev != slashSt.st_dev else {
+            return false
+        }
+
+        var sfs = statfs()
+        guard statfs(root, &sfs) == 0 else { return false }
+        let mntName = withUnsafePointer(to: &sfs.f_mntonname) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
+                String(cString: $0)
+            }
+        }
+        return mntName == root
+    }
+
+    /// Detects when macOS mounted a drive under a renamed path (e.g. `/Volumes/extra2 1`)
+    /// because an orphaned ghost directory blocked the expected mount point (`/Volumes/extra2`).
+    static func renamedMount(for expectedPath: String) -> ExternalDrive? {
+        let expectedRoot = volumeRoot(for: expectedPath)
+        guard expectedRoot != "/", !isVolumeMounted(for: expectedRoot) else { return nil }
+        let expectedName = (expectedRoot as NSString).lastPathComponent
+        return discoverExternalDrives().first { drive in
+            drive.name == expectedName && drive.mountPath != expectedRoot
+        }
+    }
+
+    /// True if `path` exists as a non-mount ghost directory under `/Volumes/<name>`.
+    static func isGhostMountDirectory(for expectedPath: String) -> Bool {
+        let root = volumeRoot(for: expectedPath)
+        guard root != "/" else { return false }
+        var st = stat()
+        guard lstat(root, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+        return !isVolumeMounted(for: root)
     }
 
     // MARK: - iCloud Detection
@@ -958,6 +996,599 @@ enum DriveManager {
         }
 
         return results.sorted { $0.totalBytes > $1.totalBytes }
+    }
+
+    // MARK: - External Terminal / CLI App Discovery & Shim Inspection
+
+    struct CLIShimMetadata {
+        let cliId: String
+        let targetPath: String?
+    }
+
+    static func readCLIShimMetadata(at path: String) -> CLIShimMetadata? {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0, st.st_size < 4096 else {
+            return nil
+        }
+        guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? fh.close() }
+        let data = fh.readData(ofLength: 1024)
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        var cliId: String? = nil
+        var target: String? = nil
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.hasPrefix("# APPSTAGE-CLI-SHIM:") {
+                cliId = String(line.dropFirst("# APPSTAGE-CLI-SHIM:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if line.hasPrefix("# APPSTAGE-CLI-TARGET:") {
+                target = String(line.dropFirst("# APPSTAGE-CLI-TARGET:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        guard let cliId, !cliId.isEmpty else { return nil }
+        return CLIShimMetadata(cliId: cliId, targetPath: target)
+    }
+
+    static func isAppStageCLIShim(at path: String) -> Bool {
+        readCLIShimMetadata(at: path) != nil
+    }
+
+    /// Resolves a path's first symlink component that crosses onto an external volume `/Volumes/*`.
+    /// Example: `/Users/ben/.kimi-code/bin/kimi` where `~/.kimi-code -> /Volumes/extra2/DevTools/dot-kimi-code`
+    /// returns `(symlinkPath: "/Users/ben/.kimi-code", externalTarget: "/Volumes/extra2/DevTools/dot-kimi-code", relativeSubpath: "bin/kimi")`.
+    static func externalSymlinkBoundary(for path: String) -> (symlinkPath: String, externalTarget: String, relativeSubpath: String)? {
+        let fm = FileManager.default
+        let std = (path as NSString).standardizingPath
+        let parts = std.split(separator: "/").map(String.init)
+        var cur = ""
+        for (idx, part) in parts.enumerated() {
+            cur += "/\(part)"
+            if let dest = try? fm.destinationOfSymbolicLink(atPath: cur) {
+                let resolved = dest.hasPrefix("/")
+                    ? (dest as NSString).standardizingPath
+                    : (((cur as NSString).deletingLastPathComponent as NSString).appendingPathComponent(dest) as NSString).standardizingPath
+                if isExternalPath(resolved) {
+                    let rest = parts.dropFirst(idx + 1).joined(separator: "/")
+                    return (cur, resolved, rest)
+                }
+                // Follow intermediate local symlink (e.g. ~/.local/bin/claude -> ~/.local/share/claude/versions/2.1.347)
+                let tail = parts.dropFirst(idx + 1).joined(separator: "/")
+                let nextPath = tail.isEmpty ? resolved : "\(resolved)/\(tail)"
+                if nextPath != std {
+                    return externalSymlinkBoundary(for: nextPath)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Discovers terminal/CLI tools whose executable or primary data directory resides on an external drive.
+    /// Automatically detects self-updated versions (e.g. new Claude/Codex/Cursor-Agent/JCode/Grok versions)
+    /// and merges cleanly with existing user settings (pinned/autoOffload/stageDataDirs).
+    static func discoverExternalCLITools(
+        existing: [ManagedCLIApp],
+        managedApps: [ManagedApp]
+    ) -> [ManagedCLIApp] {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let localBin = "\(home)/.local/bin"
+        let existingById = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+
+        // Map existing ManagedApp dataDirs by lowercased symlinkPath so CLI tools share the exact same slug/coldPath
+        var appDataBySymlink: [String: DataDirMapping] = [:]
+        for app in managedApps {
+            for dd in app.dataDirs {
+                appDataBySymlink[dd.symlinkPath.lowercased()] = dd
+            }
+        }
+
+        func makeDataMapping(symlinkPath: String, slug: String, label: String) -> DataDirMapping? {
+            if let shared = appDataBySymlink[symlinkPath.lowercased()] {
+                return shared
+            }
+            guard let dest = try? fm.destinationOfSymbolicLink(atPath: symlinkPath) else { return nil }
+            let resolved = dest.hasPrefix("/")
+                ? (dest as NSString).standardizingPath
+                : (((symlinkPath as NSString).deletingLastPathComponent as NSString).appendingPathComponent(dest) as NSString).standardizingPath
+            if isExternalPath(resolved) {
+                return DataDirMapping(slug: slug, label: label, symlinkPath: symlinkPath, coldPath: resolved, stageInPlace: false)
+            }
+            // If currently staged on NVMe by AppStage, preserve the existing coldPath from config
+            if resolved.contains("/Application Support/AppStage/"),
+               let existingDD = existing.flatMap(\.dataDirs).first(where: { $0.symlinkPath.lowercased() == symlinkPath.lowercased() }) {
+                return existingDD
+            }
+            return nil
+        }
+
+        func resolveLogicalExecutable(at path: String, fallbackTarget: String?) -> (logicalPath: String, realPath: String)? {
+            if let meta = readCLIShimMetadata(at: path) {
+                let target = meta.targetPath ?? fallbackTarget ?? ""
+                guard !target.isEmpty else { return nil }
+                let real = (target as NSString).resolvingSymlinksInPath
+                guard fm.fileExists(atPath: real) || fm.fileExists(atPath: target) else { return nil }
+                return (target, real)
+            }
+            guard fm.fileExists(atPath: path) else { return nil }
+            var st = stat()
+            guard lstat(path, &st) == 0 else { return nil }
+            if (st.st_mode & S_IFMT) == S_IFLNK {
+                if let dest = try? fm.destinationOfSymbolicLink(atPath: path) {
+                    let logical = dest.hasPrefix("/")
+                        ? (dest as NSString).standardizingPath
+                        : (((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(dest) as NSString).standardizingPath
+                    let real = (path as NSString).resolvingSymlinksInPath
+                    return (logical, real)
+                }
+            }
+            let real = (path as NSString).resolvingSymlinksInPath
+            return (path, real)
+        }
+
+        func estimateBytes(execPath: String, runtimeDir: String?, dataDirs: [DataDirMapping]) -> Int64 {
+            var total: Int64 = 0
+            if let rd = runtimeDir {
+                let realRD = (rd as NSString).resolvingSymlinksInPath
+                if let cached = cachedSize(for: realRD), cached > 0 {
+                    total += cached
+                } else {
+                    total += ArchiveTransfer.fileSizeBytes(at: (execPath as NSString).resolvingSymlinksInPath)
+                }
+            } else {
+                total += ArchiveTransfer.fileSizeBytes(at: (execPath as NSString).resolvingSymlinksInPath)
+            }
+            for dd in dataDirs {
+                if let cached = cachedSize(for: dd.coldPath), cached > 0 {
+                    total += cached
+                }
+            }
+            return total
+        }
+
+        func mergeUserPrefs(_ item: ManagedCLIApp) -> ManagedCLIApp {
+            guard let prev = existingById[item.id] else { return item }
+            var out = item
+            out.pinnedToNVMe = prev.pinnedToNVMe
+            out.autoOffload = prev.autoOffload
+            out.stageDataDirs = prev.stageDataDirs
+            return out
+        }
+
+        var discoveredById: [String: ManagedCLIApp] = [:]
+        var claimedCommands = Set<String>()
+
+        // --- 1. Curated multi-component / well-known CLI tools (exact bundle + data layout) ---
+
+        // 1a. Claude Code (`claude`)
+        if let resolved = resolveLogicalExecutable(
+            at: "\(localBin)/claude",
+            fallbackTarget: existingById["claude"]?.sourceExecutablePath
+        ), isExternalPath(resolved.realPath) {
+            var dds: [DataDirMapping] = []
+            if let dd = makeDataMapping(symlinkPath: "\(home)/.claude", slug: "cli-dot-claude", label: "Claude Code data") {
+                dds.append(dd)
+            }
+            let item = ManagedCLIApp(
+                id: "claude",
+                name: "Claude Code",
+                commands: ["claude"],
+                shimPaths: ["\(localBin)/claude"],
+                shimTargets: ["\(localBin)/claude": resolved.logicalPath],
+                sourceExecutablePath: resolved.logicalPath,
+                stagingMode: "singleFile",
+                runtimeSourceDir: nil,
+                runtimeSymlinkPath: nil,
+                runtimeRelativeExec: nil,
+                dataDirs: dds,
+                stageDataDirs: !dds.isEmpty,
+                pinnedToNVMe: false,
+                autoOffload: true,
+                estimatedBytes: estimateBytes(execPath: resolved.realPath, runtimeDir: nil, dataDirs: dds)
+            )
+            discoveredById[item.id] = mergeUserPrefs(item)
+            claimedCommands.insert("claude")
+        }
+
+        // 1b. Codex CLI (`codex`, `codex-code-mode-host`)
+        if let resolved = resolveLogicalExecutable(
+            at: "\(localBin)/codex",
+            fallbackTarget: existingById["codex"]?.sourceExecutablePath
+        ), isExternalPath(resolved.realPath) {
+            // Release bundle dir is parent of bin/ (e.g. .../releases/0.175.0-aarch64-apple-darwin)
+            let binDir = (resolved.realPath as NSString).deletingLastPathComponent
+            let releaseDir: String
+            let relExec: String
+            if (binDir as NSString).lastPathComponent == "bin" {
+                releaseDir = (binDir as NSString).deletingLastPathComponent
+                relExec = "bin/\((resolved.realPath as NSString).lastPathComponent)"
+            } else {
+                releaseDir = binDir
+                relExec = (resolved.realPath as NSString).lastPathComponent
+            }
+            var shims = ["\(localBin)/codex"]
+            var targets = ["\(localBin)/codex": resolved.logicalPath]
+            var cmds = ["codex"]
+            if fm.fileExists(atPath: "\(localBin)/codex-code-mode-host") {
+                let hostPath = "\(localBin)/codex-code-mode-host"
+                let hostRes = resolveLogicalExecutable(at: hostPath, fallbackTarget: existingById["codex"]?.shimTargets[hostPath])
+                shims.append(hostPath)
+                targets[hostPath] = hostRes?.logicalPath ?? "\(releaseDir)/bin/codex-code-mode-host"
+                cmds.append("codex-code-mode-host")
+            }
+            var dds: [DataDirMapping] = []
+            if let dd = makeDataMapping(symlinkPath: "\(home)/.codex", slug: "cli-dot-codex", label: "Codex CLI data") {
+                dds.append(dd)
+            }
+            let item = ManagedCLIApp(
+                id: "codex",
+                name: "Codex CLI",
+                commands: cmds,
+                shimPaths: shims,
+                shimTargets: targets,
+                sourceExecutablePath: resolved.logicalPath,
+                stagingMode: "bundleDir",
+                runtimeSourceDir: releaseDir,
+                runtimeSymlinkPath: nil,
+                runtimeRelativeExec: relExec,
+                dataDirs: dds,
+                stageDataDirs: !dds.isEmpty,
+                pinnedToNVMe: false,
+                autoOffload: true,
+                estimatedBytes: estimateBytes(execPath: resolved.realPath, runtimeDir: releaseDir, dataDirs: dds)
+            )
+            discoveredById[item.id] = mergeUserPrefs(item)
+            for c in cmds { claimedCommands.insert(c) }
+        }
+
+        // 1c. Cursor Agent (`cursor-agent`, `agent`)
+        if let resolved = resolveLogicalExecutable(
+            at: "\(localBin)/cursor-agent",
+            fallbackTarget: existingById["cursor-agent"]?.sourceExecutablePath
+        ), isExternalPath(resolved.realPath) {
+            let versionDir = (resolved.realPath as NSString).deletingLastPathComponent
+            let relExec = (resolved.realPath as NSString).lastPathComponent
+            var shims = ["\(localBin)/cursor-agent"]
+            var targets = ["\(localBin)/cursor-agent": resolved.logicalPath]
+            var cmds = ["cursor-agent"]
+            if fm.fileExists(atPath: "\(localBin)/agent") {
+                let agentPath = "\(localBin)/agent"
+                let agentTarget = resolveLogicalExecutable(at: agentPath, fallbackTarget: existingById["cursor-agent"]?.shimTargets[agentPath])
+                if agentTarget == nil || agentTarget?.realPath == resolved.realPath || isAppStageCLIShim(at: agentPath) {
+                    shims.append(agentPath)
+                    targets[agentPath] = resolved.logicalPath
+                    cmds.append("agent")
+                }
+            }
+            var dds: [DataDirMapping] = []
+            if let dd = makeDataMapping(symlinkPath: "\(home)/.cursor", slug: "dot-cursor", label: "Cursor config") {
+                dds.append(dd)
+            }
+            let item = ManagedCLIApp(
+                id: "cursor-agent",
+                name: "Cursor Agent",
+                commands: cmds,
+                shimPaths: shims,
+                shimTargets: targets,
+                sourceExecutablePath: resolved.logicalPath,
+                stagingMode: "bundleDir",
+                runtimeSourceDir: versionDir,
+                runtimeSymlinkPath: nil,
+                runtimeRelativeExec: relExec,
+                dataDirs: dds,
+                stageDataDirs: !dds.isEmpty,
+                pinnedToNVMe: false,
+                autoOffload: true,
+                estimatedBytes: estimateBytes(execPath: resolved.realPath, runtimeDir: versionDir, dataDirs: dds)
+            )
+            discoveredById[item.id] = mergeUserPrefs(item)
+            for c in cmds { claimedCommands.insert(c) }
+        }
+
+        // 1d. Kimi Code (`kimi`) — ~/.kimi-code is symlinked to external drive and contains bin/kimi + data
+        let kimiHome = "\(home)/.kimi-code"
+        let kimiBin = "\(kimiHome)/bin/kimi"
+        if let kimiBoundary = externalSymlinkBoundary(for: kimiBin), fm.fileExists(atPath: kimiBin) {
+            let item = ManagedCLIApp(
+                id: "kimi",
+                name: "Kimi Code",
+                commands: ["kimi"],
+                shimPaths: ["\(localBin)/kimi"],
+                shimTargets: ["\(localBin)/kimi": kimiBin],
+                sourceExecutablePath: kimiBin,
+                stagingMode: "symlinkDir",
+                runtimeSourceDir: kimiBoundary.externalTarget,
+                runtimeSymlinkPath: kimiBoundary.symlinkPath,
+                runtimeRelativeExec: kimiBoundary.relativeSubpath,
+                dataDirs: [],
+                stageDataDirs: false,
+                pinnedToNVMe: false,
+                autoOffload: true,
+                estimatedBytes: estimateBytes(execPath: kimiBin, runtimeDir: kimiBoundary.externalTarget, dataDirs: [])
+            )
+            discoveredById[item.id] = mergeUserPrefs(item)
+            claimedCommands.insert("kimi")
+        }
+
+        // 1e. JCode (`jcode`) — ~/.jcode is symlinked to external drive and contains builds/ + sessions
+        if let resolved = resolveLogicalExecutable(
+            at: "\(localBin)/jcode",
+            fallbackTarget: existingById["jcode"]?.sourceExecutablePath
+        ), isExternalPath(resolved.realPath) {
+            let jcodeBoundary = externalSymlinkBoundary(for: resolved.logicalPath)
+            let item = ManagedCLIApp(
+                id: "jcode",
+                name: "JCode",
+                commands: ["jcode"],
+                shimPaths: ["\(localBin)/jcode"],
+                shimTargets: ["\(localBin)/jcode": resolved.logicalPath],
+                sourceExecutablePath: resolved.logicalPath,
+                stagingMode: jcodeBoundary != nil ? "symlinkDir" : "singleFile",
+                runtimeSourceDir: jcodeBoundary?.externalTarget,
+                runtimeSymlinkPath: jcodeBoundary?.symlinkPath,
+                runtimeRelativeExec: jcodeBoundary?.relativeSubpath,
+                dataDirs: [],
+                stageDataDirs: false,
+                pinnedToNVMe: false,
+                autoOffload: true,
+                estimatedBytes: estimateBytes(execPath: resolved.realPath, runtimeDir: jcodeBoundary?.externalTarget, dataDirs: [])
+            )
+            discoveredById[item.id] = mergeUserPrefs(item)
+            claimedCommands.insert("jcode")
+        }
+
+        // 1f. Grok CLI (`grok`, `gork`)
+        if let resolved = resolveLogicalExecutable(
+            at: "\(localBin)/grok",
+            fallbackTarget: existingById["grok"]?.sourceExecutablePath
+        ), isExternalPath(resolved.realPath) {
+            var shims = ["\(localBin)/grok"]
+            var targets = ["\(localBin)/grok": resolved.logicalPath]
+            var cmds = ["grok"]
+            if fm.fileExists(atPath: "\(home)/.grok/bin/gork") || fm.fileExists(atPath: "\(localBin)/gork") {
+                shims.append("\(localBin)/gork")
+                targets["\(localBin)/gork"] = resolved.logicalPath
+                cmds.append("gork")
+            }
+            var dds: [DataDirMapping] = []
+            if let dd = makeDataMapping(symlinkPath: "\(home)/.grok/sessions", slug: "cli-grok-sessions", label: "Grok sessions") {
+                dds.append(dd)
+            }
+            let item = ManagedCLIApp(
+                id: "grok",
+                name: "Grok CLI",
+                commands: cmds,
+                shimPaths: shims,
+                shimTargets: targets,
+                sourceExecutablePath: resolved.logicalPath,
+                stagingMode: "singleFile",
+                runtimeSourceDir: nil,
+                runtimeSymlinkPath: nil,
+                runtimeRelativeExec: nil,
+                dataDirs: dds,
+                stageDataDirs: !dds.isEmpty,
+                pinnedToNVMe: false,
+                autoOffload: true,
+                estimatedBytes: estimateBytes(execPath: resolved.realPath, runtimeDir: nil, dataDirs: dds)
+            )
+            discoveredById[item.id] = mergeUserPrefs(item)
+            for c in cmds { claimedCommands.insert(c) }
+        }
+
+        // 1g. OpenCode (`opencode`, `opencode2`) — NVMe binary with external data directory (~/.local/share/opencode)
+        if fm.isExecutableFile(atPath: "/opt/homebrew/bin/opencode"),
+           let dd = makeDataMapping(symlinkPath: "\(home)/.local/share/opencode", slug: "cli-opencode-data", label: "OpenCode data") {
+            var shims = ["\(localBin)/opencode"]
+            var targets = ["\(localBin)/opencode": "/opt/homebrew/bin/opencode"]
+            var cmds = ["opencode"]
+            if fm.isExecutableFile(atPath: "/opt/homebrew/bin/opencode2") {
+                shims.append("\(localBin)/opencode2")
+                targets["\(localBin)/opencode2"] = "/opt/homebrew/bin/opencode2"
+                cmds.append("opencode2")
+            }
+            let item = ManagedCLIApp(
+                id: "opencode",
+                name: "OpenCode",
+                commands: cmds,
+                shimPaths: shims,
+                shimTargets: targets,
+                sourceExecutablePath: "/opt/homebrew/bin/opencode",
+                stagingMode: "dataOnly",
+                runtimeSourceDir: nil,
+                runtimeSymlinkPath: nil,
+                runtimeRelativeExec: nil,
+                dataDirs: [dd],
+                stageDataDirs: true,
+                pinnedToNVMe: false,
+                autoOffload: true,
+                estimatedBytes: estimateBytes(execPath: "/opt/homebrew/bin/opencode", runtimeDir: nil, dataDirs: [dd])
+            )
+            discoveredById[item.id] = mergeUserPrefs(item)
+            for c in cmds { claimedCommands.insert(c) }
+        }
+
+        // 1h. Rust Toolchain (`cargo`, `rustc`, `rustup`, `rust-analyzer`, `rustfmt`, `clippy-driver`, etc.)
+        let rustupBin = "\(home)/.cargo/bin/rustup"
+        if let cargoBoundary = externalSymlinkBoundary(for: rustupBin), fm.fileExists(atPath: rustupBin) {
+            let cargoDir = "\(home)/.cargo/bin"
+            let rustCmds = ((try? fm.contentsOfDirectory(atPath: cargoDir)) ?? [])
+                .filter { !$0.hasPrefix(".") && fm.isExecutableFile(atPath: "\(cargoDir)/\($0)") }
+                .sorted()
+            if !rustCmds.isEmpty {
+                var dds: [DataDirMapping] = []
+                if let dd = makeDataMapping(symlinkPath: "\(home)/.rustup", slug: "cli-dot-rustup", label: "Rust toolchains") {
+                    dds.append(dd)
+                }
+                let rustTargets = Dictionary(uniqueKeysWithValues: rustCmds.map { ("\(localBin)/\($0)", "\(cargoDir)/\($0)") })
+                let item = ManagedCLIApp(
+                    id: "rust-toolchain",
+                    name: "Rust & Cargo",
+                    commands: rustCmds,
+                    shimPaths: rustCmds.map { "\(localBin)/\($0)" },
+                    shimTargets: rustTargets,
+                    sourceExecutablePath: rustupBin,
+                    stagingMode: "symlinkDir",
+                    runtimeSourceDir: cargoBoundary.externalTarget,
+                    runtimeSymlinkPath: cargoBoundary.symlinkPath,
+                    runtimeRelativeExec: cargoBoundary.relativeSubpath,
+                    dataDirs: dds,
+                    stageDataDirs: !dds.isEmpty,
+                    pinnedToNVMe: false,
+                    autoOffload: true,
+                    estimatedBytes: estimateBytes(execPath: rustupBin, runtimeDir: cargoBoundary.externalTarget, dataDirs: dds)
+                )
+                discoveredById[item.id] = mergeUserPrefs(item)
+                for c in rustCmds { claimedCommands.insert(c) }
+            }
+        }
+
+        // 1i. Dotnet SDK (`dotnet`)
+        if let resolved = resolveLogicalExecutable(
+            at: "/opt/homebrew/bin/dotnet",
+            fallbackTarget: existingById["dotnet"]?.sourceExecutablePath
+        ), isExternalPath(resolved.realPath) {
+            let dotnetDir = (resolved.realPath as NSString).deletingLastPathComponent
+            let item = ManagedCLIApp(
+                id: "dotnet",
+                name: ".NET SDK",
+                commands: ["dotnet"],
+                shimPaths: ["\(localBin)/dotnet"],
+                shimTargets: ["\(localBin)/dotnet": resolved.logicalPath],
+                sourceExecutablePath: resolved.logicalPath,
+                stagingMode: "bundleDir",
+                runtimeSourceDir: dotnetDir,
+                runtimeSymlinkPath: nil,
+                runtimeRelativeExec: (resolved.realPath as NSString).lastPathComponent,
+                dataDirs: [],
+                stageDataDirs: false,
+                pinnedToNVMe: false,
+                autoOffload: true,
+                estimatedBytes: estimateBytes(execPath: resolved.realPath, runtimeDir: dotnetDir, dataDirs: [])
+            )
+            discoveredById[item.id] = mergeUserPrefs(item)
+            claimedCommands.insert("dotnet")
+        }
+
+        // --- 2. Auto-discover ANY remaining external executables in ~/.local/bin, ~/go/bin, /opt/homebrew/bin ---
+        let skipNames: Set<String> = ["appstage", "appstage-exec", "nvme-open", "nvme-run"]
+        let scanDirs: [(dir: String, inPlace: Bool)] = [
+            (localBin, true),
+            ("\(home)/go/bin", false),
+            ("/opt/homebrew/bin", false)
+        ]
+
+        // Group pipx and uv tools by shared symlink root so Python shebangs resolve to NVMe cleanly
+        var groupedBySymlinkRoot: [String: (boundary: (symlinkPath: String, externalTarget: String, relativeSubpath: String), cmds: [(cmd: String, shimPath: String, logicalPath: String, relExec: String)])] = [:]
+
+        for (dir, inPlace) in scanDirs {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for name in entries.sorted() {
+                if name.hasPrefix(".") || skipNames.contains(name) || claimedCommands.contains(name) { continue }
+                let full = "\(dir)/\(name)"
+                if isAppStageCLIShim(at: full) {
+                    // Already a shim for an existing CLI — preserve if not yet discovered
+                    if let meta = readCLIShimMetadata(at: full),
+                       discoveredById[meta.cliId] == nil,
+                       let prev = existingById[meta.cliId] {
+                        discoveredById[prev.id] = prev
+                        for c in prev.commands { claimedCommands.insert(c) }
+                    }
+                    continue
+                }
+                guard fm.isExecutableFile(atPath: full) else { continue }
+                var st = stat()
+                guard lstat(full, &st) == 0 else { continue }
+                if (st.st_mode & S_IFMT) == S_IFDIR { continue }
+
+                guard let resolved = resolveLogicalExecutable(at: full, fallbackTarget: nil),
+                      isExternalPath(resolved.realPath) else { continue }
+
+                let shimDest = inPlace ? full : "\(localBin)/\(name)"
+
+                // Python venvs (pipx / uv tools) have hardcoded shebangs into ~/Library/Application Support/pipx or ~/.local/share/uv/tools
+                if let boundary = externalSymlinkBoundary(for: resolved.logicalPath),
+                   (boundary.symlinkPath.hasSuffix("/pipx") || boundary.symlinkPath.hasSuffix("/uv/tools")) {
+                    var grp = groupedBySymlinkRoot[boundary.symlinkPath] ?? (boundary, [])
+                    grp.cmds.append((name, shimDest, resolved.logicalPath, boundary.relativeSubpath))
+                    groupedBySymlinkRoot[boundary.symlinkPath] = grp
+                    claimedCommands.insert(name)
+                    continue
+                }
+
+                // Standalone external executable -> singleFile staging
+                let cliId = name.lowercased()
+                let item = ManagedCLIApp(
+                    id: cliId,
+                    name: name,
+                    commands: [name],
+                    shimPaths: [shimDest],
+                    shimTargets: [shimDest: resolved.logicalPath],
+                    sourceExecutablePath: resolved.logicalPath,
+                    stagingMode: "singleFile",
+                    runtimeSourceDir: nil,
+                    runtimeSymlinkPath: nil,
+                    runtimeRelativeExec: nil,
+                    dataDirs: [],
+                    stageDataDirs: false,
+                    pinnedToNVMe: false,
+                    autoOffload: true,
+                    estimatedBytes: estimateBytes(execPath: resolved.realPath, runtimeDir: nil, dataDirs: [])
+                )
+                discoveredById[cliId] = mergeUserPrefs(item)
+                claimedCommands.insert(name)
+            }
+        }
+
+        // Register grouped venv CLI suites (pipx, uv tools)
+        for (symRoot, grp) in groupedBySymlinkRoot {
+            let isPipx = symRoot.hasSuffix("/pipx")
+            let cliId = isPipx ? "pipx-tools" : "uv-tools"
+            let display = isPipx ? "pipx Tools (\(grp.cmds.map(\.cmd).joined(separator: ", ")))" : "uv Tools (\(grp.cmds.map(\.cmd).joined(separator: ", ")))"
+            let grpTargets = Dictionary(uniqueKeysWithValues: grp.cmds.map { ($0.shimPath, $0.logicalPath) })
+            let item = ManagedCLIApp(
+                id: cliId,
+                name: display,
+                commands: grp.cmds.map(\.cmd),
+                shimPaths: grp.cmds.map(\.shimPath),
+                shimTargets: grpTargets,
+                sourceExecutablePath: grp.cmds.first?.logicalPath ?? symRoot,
+                stagingMode: "symlinkDir",
+                runtimeSourceDir: grp.boundary.externalTarget,
+                runtimeSymlinkPath: grp.boundary.symlinkPath,
+                runtimeRelativeExec: nil,
+                dataDirs: [],
+                stageDataDirs: false,
+                pinnedToNVMe: false,
+                autoOffload: true,
+                estimatedBytes: estimateBytes(execPath: grp.boundary.externalTarget, runtimeDir: grp.boundary.externalTarget, dataDirs: [])
+            )
+            discoveredById[cliId] = mergeUserPrefs(item)
+        }
+
+        // Preserve any previously configured CLI apps whose drive is unplugged or whose symlink is currently staged on NVMe
+        for prev in existing where discoveredById[prev.id] == nil {
+            let stagedOnNVMe: Bool = {
+                if let sym = prev.runtimeSymlinkPath,
+                   let dest = try? fm.destinationOfSymbolicLink(atPath: sym),
+                   dest.contains("/Application Support/AppStage/") {
+                    return true
+                }
+                for dd in prev.dataDirs {
+                    if let dest = try? fm.destinationOfSymbolicLink(atPath: dd.symlinkPath),
+                       dest.contains("/Application Support/AppStage/") {
+                        return true
+                    }
+                }
+                return false
+            }()
+            if stagedOnNVMe || !isVolumeMounted(for: prev.drivePath) {
+                discoveredById[prev.id] = prev
+            }
+        }
+
+        return Array(discoveredById.values).sorted { lhs, rhs in
+            if lhs.estimatedBytes != rhs.estimatedBytes {
+                return lhs.estimatedBytes > rhs.estimatedBytes
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
     }
 
     // MARK: - Sequential Drive Speed Test

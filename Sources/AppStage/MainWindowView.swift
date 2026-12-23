@@ -1543,6 +1543,21 @@ private struct AppsView: View {
         return list
     }
 
+    private var filteredCLIApps: [ManagedCLIApp] {
+        guard filter != .onMac else { return [] }
+        var list = engine.cliApps
+        if driveFilterPath != "ALL" {
+            list = list.filter { $0.drivePath == driveFilterPath }
+        }
+        if !searchText.isEmpty {
+            list = list.filter { cli in
+                cli.name.localizedCaseInsensitiveContains(searchText)
+                    || cli.commands.contains(where: { $0.localizedCaseInsensitiveContains(searchText) })
+            }
+        }
+        return list
+    }
+
     private var filteredMacApps: [InstalledAppInfo] {
         guard filter != .onDrive else { return [] }
         if searchText.isEmpty { return engine.installedMacApps }
@@ -1631,6 +1646,51 @@ private struct AppsView: View {
                                     engine: engine
                                 )
                                 if idx < filteredManagedApps.count - 1 {
+                                    Divider().padding(.leading, 58)
+                                }
+                            }
+                        }
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+                        )
+                    }
+                }
+
+                // Terminal & CLI Apps Section (Auto-Staged to Mac SSD on Launch)
+                if !filteredCLIApps.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Terminal & CLI Apps")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text("\(filteredCLIApps.count)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            if engine.autoStageCLITools {
+                                Text("NVMe Auto-Stage ON")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.blue)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.blue.opacity(0.12), in: Capsule())
+                            }
+                            Spacer()
+                            Button("Rescan CLIs") {
+                                engine.refreshAndSyncCLIToolsAsync()
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 12))
+                        }
+
+                        VStack(spacing: 0) {
+                            ForEach(Array(filteredCLIApps.enumerated()), id: \.element.id) { idx, cli in
+                                ManagedCLIRow(
+                                    cli: cli,
+                                    status: engine.cliStatuses[cli.id] ?? .offloaded,
+                                    engine: engine
+                                )
+                                if idx < filteredCLIApps.count - 1 {
                                     Divider().padding(.leading, 58)
                                 }
                             }
@@ -1813,6 +1873,114 @@ private struct ManagedAppRow: View {
                     Divider()
                     Button("Move Permanently Back to Mac") {
                         engine.restoreAppToMac(app)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+    }
+}
+
+private struct ManagedCLIRow: View {
+    let cli: ManagedCLIApp
+    let status: AppLiveStatus
+    @ObservedObject var engine: StageEngine
+
+    private var badgeColor: Color {
+        switch status {
+        case .offloaded: return .green
+        case .staging, .offloading: return .orange
+        case .activeOnNVMe: return .blue
+        case .waitingGrace: return .orange
+        case .pinnedOnNVMe: return .purple
+        case .error: return .red
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.primary.opacity(0.07))
+                    .frame(width: 34, height: 34)
+                Image(systemName: "terminal.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(cli.name)
+                        .font(.system(size: 13.5, weight: .medium))
+                    ForEach(cli.commands.prefix(3), id: \.self) { cmd in
+                        Text(cmd)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                    if cli.commands.count > 3 {
+                        Text("+\(cli.commands.count - 3)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                HStack(spacing: 6) {
+                    if cli.estimatedBytes > 0 {
+                        Text(formatByteCount(cli.estimatedBytes))
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Text("·").foregroundStyle(.tertiary)
+                    }
+                    Text(cli.driveName)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    if !cli.dataDirs.isEmpty {
+                        Text("·").foregroundStyle(.tertiary)
+                        Text("\(cli.dataDirs.count) data \(cli.dataDirs.count == 1 ? "folder" : "folders")")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                            .help(cli.dataDirs.map { "\($0.label): \($0.symlinkPath)" }.joined(separator: "\n"))
+                    }
+                }
+            }
+
+            Spacer()
+
+            Text(status.label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(badgeColor)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(badgeColor.opacity(0.11), in: Capsule())
+
+            if status.isBusy {
+                Button("Cancel") {
+                    engine.cancelTransfer(key: "cli:\(cli.id)")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else {
+                Menu {
+                    Button(cli.pinnedToNVMe ? "Unpin (Allow Auto-Offload)" : "Keep Pinned on Mac SSD") {
+                        engine.togglePinCLI(cliId: cli.id)
+                    }
+                    if case .activeOnNVMe = status {
+                        Button("Free Mac Space Now") {
+                            engine.offloadCLI(cliId: cli.id)
+                        }
+                    } else if case .offloaded = status {
+                        Button("Load to Mac SSD Now") {
+                            engine.stageCLISync(cliId: cli.id, requestedTarget: nil, invokedAs: nil, callerPid: nil, onProgress: nil) { _, _ in }
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -2173,6 +2341,40 @@ private struct DrivesSettingsView: View {
                             }
                             .labelsHidden()
                             .frame(width: 165)
+                        }
+                        Divider().padding(.leading, 14)
+
+                        SettingsRow(
+                            title: "Auto-Stage Terminal & CLI Tools to Mac SSD",
+                            subtitle: "Intercepts CLI tools stored on external drives (claude, codex, kimi, jcode, cursor-agent, etc.) and runs them from NVMe"
+                        ) {
+                            Toggle("", isOn: Binding(
+                                get: { engine.autoStageCLITools },
+                                set: { engine.setAutoStageCLITools($0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                        }
+                        Divider().padding(.leading, 14)
+
+                        SettingsRow(
+                            title: "Auto-Free CLI Tools After Idle",
+                            subtitle: "Delay after terminal tools exit before syncing data back to external drive"
+                        ) {
+                            Picker("", selection: Binding(
+                                get: { engine.cliGraceSeconds },
+                                set: {
+                                    engine.cliGraceSeconds = $0
+                                    engine.saveConfig()
+                                }
+                            )) {
+                                Text("15 seconds").tag(15)
+                                Text("1 minute").tag(60)
+                                Text("5 minutes").tag(300)
+                                Text("15 minutes").tag(900)
+                            }
+                            .labelsHidden()
+                            .frame(width: 130)
                         }
                         Divider().padding(.leading, 14)
 

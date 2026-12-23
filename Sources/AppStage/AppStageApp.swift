@@ -10,8 +10,13 @@ struct AppStageApp: App {
         MenuBarExtra {
             MenuBarPopoverView(engine: engine)
         } label: {
-            let anyBusy = !engine.activeTransfers.isEmpty || engine.statuses.values.contains { $0.isBusy }
+            let anyBusy = !engine.activeTransfers.isEmpty
+                || engine.statuses.values.contains { $0.isBusy }
+                || engine.cliStatuses.values.contains { $0.isBusy }
             let activeCount = engine.statuses.values.filter {
+                if case .activeOnNVMe = $0 { return true }
+                return false
+            }.count + engine.cliStatuses.values.filter {
                 if case .activeOnNVMe = $0 { return true }
                 return false
             }.count + engine.stagedFiles.count

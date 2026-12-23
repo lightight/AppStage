@@ -15,6 +15,17 @@ struct MenuBarPopoverView: View {
         }
     }
 
+    private var activeCLIs: [ManagedCLIApp] {
+        engine.cliApps.filter { cli in
+            switch engine.cliStatuses[cli.id] {
+            case .activeOnNVMe, .waitingGrace, .staging, .offloading:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Crisp Header
@@ -140,8 +151,8 @@ struct MenuBarPopoverView: View {
                 Divider()
             }
 
-            // Loaded on Mac SSD Section (Active Apps + Boosted Folders)
-            if !activeApps.isEmpty || !engine.stagedFiles.isEmpty {
+            // Loaded on Mac SSD Section (Active Apps + Active CLIs + Boosted Folders)
+            if !activeApps.isEmpty || !activeCLIs.isEmpty || !engine.stagedFiles.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("LOADED ON MAC SSD")
                         .font(.system(size: 10, weight: .semibold))
@@ -175,6 +186,36 @@ struct MenuBarPopoverView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+
+                    ForEach(activeCLIs) { cli in
+                        let st = engine.cliStatuses[cli.id] ?? .activeOnNVMe
+                        HStack(spacing: 8) {
+                            Image(systemName: "terminal.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.blue)
+                                .frame(width: 22, height: 22)
+                                .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(cli.name)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                Text("\(st.label) · \(cli.driveName)")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.blue)
+                            }
+                            Spacer()
+                            if case .activeOnNVMe = st {
+                                Button("Offload") {
+                                    engine.offloadCLI(cliId: cli.id)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.blue.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
 
                     ForEach(engine.stagedFiles) { rec in

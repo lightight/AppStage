@@ -4,6 +4,7 @@ import Foundation
 
 final class StubDelegate: NSObject, NSApplicationDelegate {
     private var collectedURLs: [String] = []
+    private var collectedArgs: [String] = []
     private var dispatched = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -18,7 +19,7 @@ final class StubDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
         if let urlStr = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue, !urlStr.isEmpty {
-            appendUnique(urlStr)
+            appendUniqueURL(urlStr)
             scheduleDispatch(delay: 0.06)
         }
     }
@@ -26,26 +27,35 @@ final class StubDelegate: NSObject, NSApplicationDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
             // Preserve full URL string for web/custom schemes (https://, discord://, cursor://) AND file:// URLs!
-            appendUnique(url.absoluteString)
+            appendUniqueURL(url.absoluteString)
         }
         scheduleDispatch(delay: 0.06)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Also collect non-flag CLI args (skip -psn_... from LaunchServices)
-        for arg in CommandLine.arguments.dropFirst() {
-            if arg.hasPrefix("-psn_") || arg.hasPrefix("-") { continue }
-            if arg.contains("://") {
-                appendUnique(arg)
-            } else {
-                appendUnique(URL(fileURLWithPath: arg).absoluteString)
+        // Preserve ALL user CLI arguments (including --flags from `open -a App --args --flag val`!),
+        // skipping only LaunchServices' synthetic -psn_... and -NSDocumentRevisionsDebugMode pair.
+        let rawArgs = Array(CommandLine.arguments.dropFirst())
+        var idx = 0
+        while idx < rawArgs.count {
+            let arg = rawArgs[idx]
+            if arg.hasPrefix("-psn_") {
+                idx += 1
+                continue
             }
+            if arg == "-NSDocumentRevisionsDebugMode" && idx + 1 < rawArgs.count {
+                idx += 2
+                continue
+            }
+            collectedArgs.append(arg)
+            idx += 1
         }
+
         // Small grace window so LaunchServices open-URL / open-file Apple Events arrive before we forward
         scheduleDispatch(delay: 0.14)
     }
 
-    private func appendUnique(_ value: String) {
+    private func appendUniqueURL(_ value: String) {
         if !collectedURLs.contains(value) {
             collectedURLs.append(value)
         }
@@ -106,11 +116,14 @@ final class StubDelegate: NSObject, NSApplicationDelegate {
         let targetApp = (Bundle.main.infoDictionary?["AppStageTargetApp"] as? String)
             ?? Bundle.main.bundleURL.lastPathComponent
 
-        let req: [String: Any] = [
+        var req: [String: Any] = [
             "action": "launch",
             "app": targetApp,
             "urls": collectedURLs
         ]
+        if !collectedArgs.isEmpty {
+            req["args"] = collectedArgs
+        }
         guard let payload = try? JSONSerialization.data(withJSONObject: req) else { return }
 
         if connectAndSend(payload: payload) {

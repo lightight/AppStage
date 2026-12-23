@@ -16,7 +16,14 @@ swiftc -O \
   "$ROOT/Sources/AppStageStub/main.swift" \
   -o "$BUILD_DIR/AppStageStub"
 
-echo "=== 2. Compiling AppStage 2.0.4 ($TARGET) ==="
+echo "=== 1b. Compiling AppStageExec ($TARGET) ==="
+swiftc -O \
+  -target "$TARGET" \
+  -framework Foundation \
+  "$ROOT/Sources/AppStageExec/main.swift" \
+  -o "$BUILD_DIR/AppStageExec"
+
+echo "=== 2. Compiling AppStage 2.1.0 ($TARGET) ==="
 swiftc -O \
   -parse-as-library \
   -target "$TARGET" \
@@ -150,8 +157,9 @@ echo "=== 4. Installing /Applications/AppStage.app ==="
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BUILD_DIR/AppStage" "$APP_BUNDLE/Contents/MacOS/AppStage"
 cp "$BUILD_DIR/AppStageStub" "$APP_BUNDLE/Contents/Resources/AppStageStub"
+cp "$BUILD_DIR/AppStageExec" "$APP_BUNDLE/Contents/Resources/AppStageExec"
 cp "$BUILD_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-chmod +x "$APP_BUNDLE/Contents/MacOS/AppStage" "$APP_BUNDLE/Contents/Resources/AppStageStub"
+chmod +x "$APP_BUNDLE/Contents/MacOS/AppStage" "$APP_BUNDLE/Contents/Resources/AppStageStub" "$APP_BUNDLE/Contents/Resources/AppStageExec"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -175,9 +183,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.0.4</string>
+  <string>2.1.0</string>
   <key>CFBundleVersion</key>
-  <string>6</string>
+  <string>7</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -224,4 +232,13 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 PLIST
 
 codesign --force --deep --sign - "$APP_BUNDLE"
+
+if [ -d "$HOME/.local/bin" ] && [ "${INSTALL_PATH:-/Applications/AppStage.app}" = "/Applications/AppStage.app" ]; then
+  cp "$ROOT/cli/nvme-open" "$HOME/.local/bin/nvme-open"
+  chmod +x "$HOME/.local/bin/nvme-open"
+  ln -sf "$HOME/.local/bin/nvme-open" "$HOME/.local/bin/appstage"
+  ln -sf "$HOME/.local/bin/nvme-open" "$HOME/.local/bin/nvme-run"
+  ln -sf "$APP_BUNDLE/Contents/Resources/AppStageExec" "$HOME/.local/bin/appstage-exec"
+fi
+
 echo "=== BUILD COMPLETE: $APP_BUNDLE ==="

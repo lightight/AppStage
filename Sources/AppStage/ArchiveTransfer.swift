@@ -519,7 +519,7 @@ enum ArchiveTransfer {
         return !isCancelled()
     }
 
-    // MARK: - Single File Copy with Progress
+    // MARK: - Single File Sequential Copy (F_RDAHEAD + 4 MB Chunks + Smooth Progress)
 
     static func copySingleFile(
         from srcPath: String,
@@ -530,48 +530,85 @@ enum ArchiveTransfer {
         onProgress: ((ProgressUpdate) -> Void)?,
         log: (String) -> Void
     ) -> Bool {
-        let totalBytes = fileSizeBytes(at: srcPath)
-        try? FileManager.default.removeItem(atPath: dstPath)
+        var srcSt = stat()
+        guard stat(srcPath, &srcSt) == 0 else {
+            log("copySingleFile: source missing \(srcPath)")
+            return false
+        }
+        let totalBytes = Int64(srcSt.st_size)
+        let perms = srcSt.st_mode & 0o777
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/cp")
-        proc.arguments = ["-p", srcPath, dstPath]
-        let errPipe = Pipe()
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = errPipe
+        let parent = (dstPath as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
 
-        registerProcess(proc)
-        defer { unregisterProcess() }
+        let tmpPath = "\(dstPath).appstage_cp_\(UUID().uuidString.prefix(6))"
+        unlink(tmpPath)
 
-        do {
-            try proc.run()
-        } catch {
-            log("Failed launching cp: \(error)")
+        let inFD = Darwin.open(srcPath, O_RDONLY)
+        guard inFD >= 0 else {
+            log("copySingleFile: cannot open \(srcPath): errno \(errno)")
+            return false
+        }
+        defer { Darwin.close(inFD) }
+        _ = fcntl(inFD, F_RDAHEAD, 1)
+
+        let outFD = Darwin.open(tmpPath, O_CREAT | O_WRONLY | O_TRUNC, perms)
+        guard outFD >= 0 else {
+            log("copySingleFile: cannot create \(tmpPath): errno \(errno)")
             return false
         }
 
-        let stopFlag = StopFlag()
-        if let onProgress, totalBytes > 0 {
-            DispatchQueue.global(qos: .utility).async {
-                var samples: [(Double, Int64)] = [(CFAbsoluteTimeGetCurrent(), 0)]
-                while !stopFlag.isStopped && proc.isRunning {
-                    usleep(200_000)
-                    if stopFlag.isStopped { break }
-                    let done = fileSizeBytes(at: dstPath)
-                    let now = CFAbsoluteTimeGetCurrent()
-                    samples.append((now, done))
+        let chunkSize = 4 * 1024 * 1024
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 4096)
+        defer { buffer.deallocate() }
+
+        var copied: Int64 = 0
+        var samples: [(Double, Int64)] = [(CFAbsoluteTimeGetCurrent(), 0)]
+        var lastEmit = CFAbsoluteTimeGetCurrent()
+        var failed = false
+
+        while !isCancelled() {
+            let n = Darwin.read(inFD, buffer, chunkSize)
+            if n < 0 {
+                if errno == EINTR { continue }
+                failed = true
+                log("copySingleFile read error on \(srcPath): errno \(errno)")
+                break
+            }
+            if n == 0 { break }
+
+            var written = 0
+            while written < n {
+                if isCancelled() { failed = true; break }
+                let w = Darwin.write(outFD, buffer.advanced(by: written), n - written)
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    failed = true
+                    log("copySingleFile write error on \(tmpPath): errno \(errno)")
+                    break
+                }
+                written += w
+            }
+            if failed { break }
+
+            copied += Int64(n)
+            if let onProgress, totalBytes > 0 {
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - lastEmit >= 0.16 || copied >= totalBytes {
+                    lastEmit = now
+                    samples.append((now, copied))
                     while samples.count > 2, now - samples[0].0 > 1.8 {
                         samples.removeFirst()
                     }
-                    let dt = max(0.1, now - samples[0].0)
-                    let db = max(0, done - samples[0].1)
+                    let dt = max(0.08, now - samples[0].0)
+                    let db = max(0, copied - samples[0].1)
                     let speed = Double(db) / dt
-                    let frac = min(0.99, Double(done) / Double(totalBytes))
-                    let doneStr = ByteCountFormatter.string(fromByteCount: done, countStyle: .file)
+                    let frac = min(0.99, Double(copied) / Double(totalBytes))
+                    let doneStr = ByteCountFormatter.string(fromByteCount: copied, countStyle: .file)
                     let totStr = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
                     let speedStr = ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file)
                     onProgress(ProgressUpdate(
-                        bytesCompleted: done,
+                        bytesCompleted: copied,
                         totalBytes: totalBytes,
                         speedBytesPerSec: speed,
                         fraction: frac,
@@ -581,19 +618,132 @@ enum ArchiveTransfer {
             }
         }
 
-        proc.waitUntilExit()
-        stopFlag.stop()
+        _ = fchmod(outFD, perms)
+        Darwin.close(outFD)
 
-        if proc.terminationStatus != 0 && !isCancelled() {
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            let errStr = String(data: errData, encoding: .utf8) ?? ""
-            log("cp failed (rc=\(proc.terminationStatus)): \(errStr.prefix(300))")
+        guard !failed && !isCancelled() else {
+            unlink(tmpPath)
             return false
         }
-        return !isCancelled()
+
+        // Preserve mtime so cache freshness checks work cleanly
+        var times = [
+            timespec(tv_sec: srcSt.st_atimespec.tv_sec, tv_nsec: srcSt.st_atimespec.tv_nsec),
+            timespec(tv_sec: srcSt.st_mtimespec.tv_sec, tv_nsec: srcSt.st_mtimespec.tv_nsec)
+        ]
+        _ = utimensat(AT_FDCWD, tmpPath, &times, 0)
+
+        if Darwin.rename(tmpPath, dstPath) != 0 {
+            unlink(tmpPath)
+            log("copySingleFile rename failed \(tmpPath) -> \(dstPath): errno \(errno)")
+            return false
+        }
+        return true
     }
 
     // MARK: - Native Swift Stub Bundle Generator (Zero Python Dependency)
+
+    static let currentStubVersion = 2
+
+    private static func appStageExecBinaryPath() -> String? {
+        let fm = FileManager.default
+        let candidates = [
+            Bundle.main.resourceURL?.appendingPathComponent("AppStageExec").path ?? "",
+            "/Applications/AppStage.app/Contents/Resources/AppStageExec"
+        ].filter { !$0.isEmpty }
+        return candidates.first(where: { fm.isExecutableFile(atPath: $0) })
+    }
+
+    /// Discovers external CLI symlinks in standard PATH bin dirs pointing inside `/Applications/<appFileName>/...`.
+    private static func externalSymlinkRelativePaths(forAppFileName appFileName: String) -> [String] {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let prefix = "/Applications/\(appFileName)/"
+        let binDirs = ["\(home)/.local/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+        var found: [String] = []
+        for dir in binDirs {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for name in entries {
+                let full = "\(dir)/\(name)"
+                guard let dest = try? fm.destinationOfSymbolicLink(atPath: full) else { continue }
+                let resolved = dest.hasPrefix("/")
+                    ? (dest as NSString).standardizingPath
+                    : (((dir as NSString).appendingPathComponent(dest)) as NSString).standardizingPath
+                if resolved.hasPrefix(prefix) {
+                    let rel = String(resolved.dropFirst(prefix.count))
+                    if !rel.isEmpty && !found.contains(rel) {
+                        found.append(rel)
+                    }
+                }
+            }
+        }
+        return found
+    }
+
+    /// Collects bundle-relative paths of main executable + CLI helper binaries inside a real `.app` bundle
+    /// so invoking `/Applications/<App>.app/Contents/MacOS/<Exec>` or `Contents/Resources/app/bin/cursor`
+    /// triggers AppStage NVMe staging transparently instead of failing with ENOENT.
+    private static func discoverMirrorableBundleBinaries(inRealApp realAppPath: String, appFileName: String, realInfo: [String: Any]) -> [String] {
+        let fm = FileManager.default
+        var relPaths = Set<String>()
+
+        if let mainExec = realInfo["CFBundleExecutable"] as? String, !mainExec.isEmpty, mainExec != "AppStageStub" {
+            relPaths.insert("Contents/MacOS/\(mainExec)")
+        }
+
+        let helperSubdirs = [
+            "Contents/MacOS",
+            "Contents/Resources/app/bin",
+            "Contents/SharedSupport/bin",
+            "Contents/Resources/bin"
+        ]
+        for sub in helperSubdirs {
+            let fullSub = "\(realAppPath)/\(sub)"
+            guard let items = try? fm.contentsOfDirectory(atPath: fullSub) else { continue }
+            for item in items {
+                if item.hasPrefix(".") || item == "AppStageStub" { continue }
+                if item.hasSuffix(".dylib") || item.hasSuffix(".so") || item.hasSuffix(".framework") { continue }
+                let itemPath = "\(fullSub)/\(item)"
+                var st = stat()
+                guard lstat(itemPath, &st) == 0 else { continue }
+                let kind = st.st_mode & S_IFMT
+                if kind == S_IFDIR { continue }
+                if fm.isExecutableFile(atPath: itemPath) {
+                    relPaths.insert("\(sub)/\(item)")
+                }
+            }
+        }
+
+        for extRel in externalSymlinkRelativePaths(forAppFileName: appFileName) {
+            if fm.fileExists(atPath: "\(realAppPath)/\(extRel)") {
+                relPaths.insert(extRel)
+            }
+        }
+
+        return Array(relPaths).sorted()
+    }
+
+    /// Installs `AppStageExec` shims at every mirrorable binary path inside `stubRoot`.
+    private static func installMirroredExecShims(inStub stubRoot: String, relativePaths: [String]) -> [String] {
+        guard let execSrc = appStageExecBinaryPath() else { return [] }
+        let fm = FileManager.default
+        var installed: [String] = []
+        for rel in relativePaths {
+            if rel.isEmpty || rel == "Contents/MacOS/AppStageStub" || rel.contains("..") { continue }
+            let dst = "\(stubRoot)/\(rel)"
+            let parent = (dst as NSString).deletingLastPathComponent
+            do {
+                try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                forceRemove(dst)
+                try fm.copyItem(atPath: execSrc, toPath: dst)
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dst)
+                installed.append(rel)
+            } catch {
+                continue
+            }
+        }
+        return installed
+    }
 
     static func buildStubBundle(
         fromRealApp realAppPath: String,
@@ -628,7 +778,7 @@ enum ArchiveTransfer {
             return false
         }
 
-        // Read real Info.plist for icon keys
+        // Read real Info.plist for icon keys & main executable name
         let realInfoPath = "\(realAppPath)/Contents/Info.plist"
         let realInfo = NSDictionary(contentsOfFile: realInfoPath) as? [String: Any] ?? [:]
         let realResDir = "\(realAppPath)/Contents/Resources"
@@ -669,6 +819,10 @@ enum ArchiveTransfer {
             }
         }
 
+        // Mirror main executable & CLI helpers with AppStageExec so direct terminal execution works too!
+        let mirrorRelPaths = discoverMirrorableBundleBinaries(inRealApp: realAppPath, appFileName: appFileName, realInfo: realInfo)
+        let installedMirrors = installMirroredExecShims(inStub: destinationStubPath, relativePaths: mirrorRelPaths)
+
         // Use the REAL CFBundleIdentifier + URL schemes + document types + versions so macOS LaunchServices
         // routes links (http/https/discord/spotify/etc.), Spotlight, and "Open With" straight to /Applications/<App>.app
         // instead of launching an unpacked copy on an external drive!
@@ -686,9 +840,16 @@ enum ArchiveTransfer {
             "LSUIElement": true,
             "NSHighResolutionCapable": true,
             "AppStageStub": true,
+            "AppStageStubVersion": currentStubVersion,
             "AppStageTargetApp": appFileName,
             "AppStageRealBundleIdentifier": bundleIdentifier
         ]
+        if let realExec = realInfo["CFBundleExecutable"] as? String, !realExec.isEmpty {
+            plist["AppStageRealExecutable"] = realExec
+        }
+        if !installedMirrors.isEmpty {
+            plist["AppStageMirroredBinaries"] = installedMirrors
+        }
 
         // Preserve URL schemes, document types, UTI declarations, and category so macOS default-app routing works
         let preservedKeys = [
@@ -743,7 +904,7 @@ enum ArchiveTransfer {
         proc.waitUntilExit()
     }
 
-    /// Upgrades an existing stub bundle's Info.plist using the real Info.plist extracted from a cold `.aar` archive or `.app` bundle.
+    /// Upgrades an existing stub bundle's Info.plist & mirrored CLI executables using the real app or cold `.aar` archive.
     static func upgradeStubFromArchiveOrApp(
         appFileName: String,
         displayName: String,
@@ -756,14 +917,27 @@ enum ArchiveTransfer {
         let fm = FileManager.default
         let aarPath = "\(coldAppPath).aar"
         var realInfo: [String: Any]? = nil
+        var mirrorPaths = Set<String>()
 
-        if fm.fileExists(atPath: "\(coldAppPath)/Contents/Info.plist") {
-            realInfo = NSDictionary(contentsOfFile: "\(coldAppPath)/Contents/Info.plist") as? [String: Any]
+        if fm.fileExists(atPath: "\(activeAppPath)/Contents/Info.plist"),
+           let activeInfo = NSDictionary(contentsOfFile: "\(activeAppPath)/Contents/Info.plist") as? [String: Any],
+           (activeInfo["AppStageStub"] as? Bool) != true {
+            realInfo = activeInfo
+            for rel in discoverMirrorableBundleBinaries(inRealApp: activeAppPath, appFileName: appFileName, realInfo: activeInfo) {
+                mirrorPaths.insert(rel)
+            }
+        } else if fm.fileExists(atPath: "\(coldAppPath)/Contents/Info.plist"),
+                  let coldInfo = NSDictionary(contentsOfFile: "\(coldAppPath)/Contents/Info.plist") as? [String: Any] {
+            realInfo = coldInfo
+            for rel in discoverMirrorableBundleBinaries(inRealApp: coldAppPath, appFileName: appFileName, realInfo: coldInfo) {
+                mirrorPaths.insert(rel)
+            }
         } else if fm.fileExists(atPath: aarPath) {
             let tmpDir = "/tmp/appstage_plist_\(UUID().uuidString.prefix(8))"
             try? fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
             defer { forceRemove(tmpDir) }
 
+            // Extract Info.plist from the archive
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/aa")
             proc.arguments = ["extract", "-i", aarPath, "-include-path", "Contents/Info.plist", "-d", tmpDir]
@@ -776,6 +950,25 @@ enum ArchiveTransfer {
             if fm.fileExists(atPath: extractedPlist) {
                 realInfo = NSDictionary(contentsOfFile: extractedPlist) as? [String: Any]
             }
+
+            if let mainExec = realInfo?["CFBundleExecutable"] as? String, !mainExec.isEmpty, mainExec != "AppStageStub" {
+                mirrorPaths.insert("Contents/MacOS/\(mainExec)")
+            }
+
+            // Include known embedded CLI helper paths for IDEs / editors + any external symlinks into this .app
+            let knownBundleCLIs: [String: [String]] = [
+                "Cursor.app": ["Contents/Resources/app/bin/cursor", "Contents/Resources/app/bin/code"],
+                "Visual Studio Code.app": ["Contents/Resources/app/bin/code"],
+                "Zed.app": ["Contents/MacOS/cli"],
+                "ZCode.app": ["Contents/Resources/app/bin/zcode"],
+                "Atomic Chat.app": ["Contents/MacOS/bun", "Contents/MacOS/uv", "Contents/MacOS/cloudflared"]
+            ]
+            if let extras = knownBundleCLIs[appFileName] {
+                for rel in extras { mirrorPaths.insert(rel) }
+            }
+            for extRel in externalSymlinkRelativePaths(forAppFileName: appFileName) {
+                mirrorPaths.insert(extRel)
+            }
         }
 
         guard let stubBinarySrc = [
@@ -785,7 +978,7 @@ enum ArchiveTransfer {
             return false
         }
 
-        // Update binary + Info.plist inside masterStubPath (preserving existing copied icons!)
+        // Update binary + Info.plist + mirrored CLI exec shims inside masterStubPath (preserving existing copied icons!)
         let stubBinDst = "\(masterStubPath)/Contents/MacOS/AppStageStub"
         let stubPlistPath = "\(masterStubPath)/Contents/Info.plist"
         guard fm.fileExists(atPath: stubPlistPath),
@@ -797,11 +990,20 @@ enum ArchiveTransfer {
         try? fm.copyItem(atPath: stubBinarySrc, toPath: stubBinDst)
         try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubBinDst)
 
+        let installedMirrors = installMirroredExecShims(inStub: masterStubPath, relativePaths: Array(mirrorPaths).sorted())
+
         let effectiveBID = (realInfo?["CFBundleIdentifier"] as? String) ?? bundleIdentifier
         stubPlist["CFBundleIdentifier"] = effectiveBID
         stubPlist["AppStageRealBundleIdentifier"] = effectiveBID
         stubPlist["AppStageStub"] = true
+        stubPlist["AppStageStubVersion"] = currentStubVersion
         stubPlist["AppStageTargetApp"] = appFileName
+        if let realExec = realInfo?["CFBundleExecutable"] as? String, !realExec.isEmpty {
+            stubPlist["AppStageRealExecutable"] = realExec
+        }
+        if !installedMirrors.isEmpty {
+            stubPlist["AppStageMirroredBinaries"] = installedMirrors
+        }
         if let v = realInfo?["CFBundleShortVersionString"] { stubPlist["CFBundleShortVersionString"] = v }
         if let v = realInfo?["CFBundleVersion"] { stubPlist["CFBundleVersion"] = v }
         if let v = realInfo?["CFBundleName"] { stubPlist["CFBundleName"] = v }

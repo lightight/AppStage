@@ -279,11 +279,170 @@ struct InstalledAppInfo: Identifiable, Hashable {
     var totalBytes: Int64 { sizeBytes + detectedDataBytes }
 }
 
-// MARK: - Config & Persisted State (Backward-Compatible with v1)
+struct ManagedCLIApp: Codable, Hashable, Identifiable {
+    /// Stable identifier (typically command name, e.g. "claude", "codex", "cursor-agent")
+    var id: String
+    /// Human-readable display name (e.g. "Claude Code", "Codex CLI", "Cursor Agent")
+    var name: String
+    /// Primary command names routed to this CLI tool (e.g. ["claude"], ["cursor-agent", "agent"])
+    var commands: [String]
+    /// Absolute shim paths on Mac SSD where AppStage maintains the executable shim (e.g. ~/.local/bin/claude)
+    var shimPaths: [String]
+    /// Per-shim original executable target path (e.g. ~/.local/bin/idb -> .../pipx/venvs/fb-idb/bin/idb)
+    var shimTargets: [String: String] = [:]
+    /// Resolved executable path (may contain symlinks like ~/.local/share/claude/versions/2.1.347 or real /Volumes/... path)
+    var sourceExecutablePath: String
+    /// Staging mode: "singleFile", "bundleDir", "symlinkDir", or "dataOnly"
+    var stagingMode: String
+    /// Directory to stage for "bundleDir" or "symlinkDir" (e.g. version dir or ~/.kimi-code); nil for "singleFile"/"dataOnly"
+    var runtimeSourceDir: String?
+    /// Optional symlink path pointing to `runtimeSourceDir` for "symlinkDir" mode (e.g. ~/.kimi-code, ~/Library/Application Support/pipx)
+    var runtimeSymlinkPath: String?
+    /// Relative executable path inside `runtimeSourceDir` when staging a directory (e.g. "bin/codex", "cursor-agent")
+    var runtimeRelativeExec: String?
+    /// Associated mutable data directories (e.g. ~/.claude -> /Volumes/extra2/DevTools/dot-claude)
+    var dataDirs: [DataDirMapping]
+    /// Whether to automatically stage linked dataDirs alongside the binary
+    var stageDataDirs: Bool
+    /// Keep staged on Mac SSD permanently until unpinned
+    var pinnedToNVMe: Bool
+    /// Automatically offload back to external drive after idle grace period
+    var autoOffload: Bool
+    /// Estimated total size in bytes (binary/runtime + data)
+    var estimatedBytes: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, commands, shimPaths, shimTargets, sourceExecutablePath, stagingMode
+        case runtimeSourceDir, runtimeSymlinkPath, runtimeRelativeExec
+        case dataDirs, stageDataDirs, pinnedToNVMe, autoOffload, estimatedBytes
+    }
+
+    init(
+        id: String,
+        name: String,
+        commands: [String],
+        shimPaths: [String],
+        shimTargets: [String: String] = [:],
+        sourceExecutablePath: String,
+        stagingMode: String,
+        runtimeSourceDir: String?,
+        runtimeSymlinkPath: String?,
+        runtimeRelativeExec: String?,
+        dataDirs: [DataDirMapping],
+        stageDataDirs: Bool,
+        pinnedToNVMe: Bool,
+        autoOffload: Bool,
+        estimatedBytes: Int64
+    ) {
+        self.id = id
+        self.name = name
+        self.commands = commands
+        self.shimPaths = shimPaths
+        self.shimTargets = shimTargets
+        self.sourceExecutablePath = sourceExecutablePath
+        self.stagingMode = stagingMode
+        self.runtimeSourceDir = runtimeSourceDir
+        self.runtimeSymlinkPath = runtimeSymlinkPath
+        self.runtimeRelativeExec = runtimeRelativeExec
+        self.dataDirs = dataDirs
+        self.stageDataDirs = stageDataDirs
+        self.pinnedToNVMe = pinnedToNVMe
+        self.autoOffload = autoOffload
+        self.estimatedBytes = estimatedBytes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        commands = try c.decodeIfPresent([String].self, forKey: .commands) ?? [id]
+        shimPaths = try c.decodeIfPresent([String].self, forKey: .shimPaths) ?? []
+        shimTargets = try c.decodeIfPresent([String: String].self, forKey: .shimTargets) ?? [:]
+        sourceExecutablePath = try c.decode(String.self, forKey: .sourceExecutablePath)
+        stagingMode = try c.decodeIfPresent(String.self, forKey: .stagingMode) ?? "singleFile"
+        runtimeSourceDir = try c.decodeIfPresent(String.self, forKey: .runtimeSourceDir)
+        runtimeSymlinkPath = try c.decodeIfPresent(String.self, forKey: .runtimeSymlinkPath)
+        runtimeRelativeExec = try c.decodeIfPresent(String.self, forKey: .runtimeRelativeExec)
+        dataDirs = try c.decodeIfPresent([DataDirMapping].self, forKey: .dataDirs) ?? []
+        stageDataDirs = try c.decodeIfPresent(Bool.self, forKey: .stageDataDirs) ?? !dataDirs.isEmpty
+        pinnedToNVMe = try c.decodeIfPresent(Bool.self, forKey: .pinnedToNVMe) ?? false
+        autoOffload = try c.decodeIfPresent(Bool.self, forKey: .autoOffload) ?? true
+        estimatedBytes = try c.decodeIfPresent(Int64.self, forKey: .estimatedBytes) ?? 0
+    }
+
+    var drivePath: String {
+        for candidate in [runtimeSourceDir, sourceExecutablePath].compactMap({ $0 }) + dataDirs.map(\.coldPath) {
+            let resolved = (candidate as NSString).resolvingSymlinksInPath
+            let comps = resolved.split(separator: "/")
+            if comps.count >= 2 && comps[0] == "Volumes" {
+                return "/Volumes/\(comps[1])"
+            }
+        }
+        return "/"
+    }
+
+    var driveName: String {
+        (drivePath as NSString).lastPathComponent
+    }
+}
+
+struct PersistedCLIState: Codable {
+    var cliId: String
+    var isStagedOnNVMe: Bool
+    var stagedRuntimePath: String?
+    var stagedExecPath: String?
+    var sourceMTime: TimeInterval
+    var sourceSize: Int64
+    var stagedDataSlugs: [String]
+    var stagedSymlinkRuntime: Bool
+    var lastStagedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case cliId, isStagedOnNVMe, stagedRuntimePath, stagedExecPath, sourceMTime, sourceSize, stagedDataSlugs, stagedSymlinkRuntime, lastStagedAt
+    }
+
+    init(
+        cliId: String,
+        isStagedOnNVMe: Bool,
+        stagedRuntimePath: String? = nil,
+        stagedExecPath: String? = nil,
+        sourceMTime: TimeInterval = 0,
+        sourceSize: Int64 = 0,
+        stagedDataSlugs: [String] = [],
+        stagedSymlinkRuntime: Bool = false,
+        lastStagedAt: Date? = nil
+    ) {
+        self.cliId = cliId
+        self.isStagedOnNVMe = isStagedOnNVMe
+        self.stagedRuntimePath = stagedRuntimePath
+        self.stagedExecPath = stagedExecPath
+        self.sourceMTime = sourceMTime
+        self.sourceSize = sourceSize
+        self.stagedDataSlugs = stagedDataSlugs
+        self.stagedSymlinkRuntime = stagedSymlinkRuntime
+        self.lastStagedAt = lastStagedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cliId = try c.decode(String.self, forKey: .cliId)
+        isStagedOnNVMe = try c.decodeIfPresent(Bool.self, forKey: .isStagedOnNVMe) ?? false
+        stagedRuntimePath = try c.decodeIfPresent(String.self, forKey: .stagedRuntimePath)
+        stagedExecPath = try c.decodeIfPresent(String.self, forKey: .stagedExecPath)
+        sourceMTime = try c.decodeIfPresent(TimeInterval.self, forKey: .sourceMTime) ?? 0
+        sourceSize = try c.decodeIfPresent(Int64.self, forKey: .sourceSize) ?? 0
+        stagedDataSlugs = try c.decodeIfPresent([String].self, forKey: .stagedDataSlugs) ?? []
+        stagedSymlinkRuntime = try c.decodeIfPresent(Bool.self, forKey: .stagedSymlinkRuntime) ?? false
+        lastStagedAt = try c.decodeIfPresent(Date.self, forKey: .lastStagedAt)
+    }
+}
+
+// MARK: - Config & Persisted State (Backward-Compatible with v1-v3)
 
 struct AppStageConfig: Codable {
-    var version: Int = 3
+    var version: Int = 4
     var defaultGraceSeconds: Int = 5
+    var cliGraceSeconds: Int = 60
     var defaultDrivePath: String? = nil
     var placementPolicy: DrivePlacementPolicy = .defaultDrive
     var disabledDrivePaths: [String] = []
@@ -291,13 +450,16 @@ struct AppStageConfig: Codable {
     var compressionMode: CompressionMode = .balanced
     var excludeDisposableCaches: Bool = true
     var autoOffloadNewApps: Bool = false
+    var autoStageCLITools: Bool = true
     var ignoredAutoOffloadApps: [String] = []
     var apps: [ManagedApp] = []
+    var cliApps: [ManagedCLIApp] = []
     var managedFolders: [ManagedFolder] = []
 
     enum CodingKeys: String, CodingKey {
         case version
         case defaultGraceSeconds
+        case cliGraceSeconds
         case defaultDrivePath
         case placementPolicy
         case disabledDrivePaths
@@ -305,14 +467,17 @@ struct AppStageConfig: Codable {
         case compressionMode
         case excludeDisposableCaches
         case autoOffloadNewApps
+        case autoStageCLITools
         case ignoredAutoOffloadApps
         case apps
+        case cliApps
         case managedFolders
     }
 
     init(
-        version: Int = 3,
+        version: Int = 4,
         defaultGraceSeconds: Int = 5,
+        cliGraceSeconds: Int = 60,
         defaultDrivePath: String? = nil,
         placementPolicy: DrivePlacementPolicy = .defaultDrive,
         disabledDrivePaths: [String] = [],
@@ -320,12 +485,15 @@ struct AppStageConfig: Codable {
         compressionMode: CompressionMode = .balanced,
         excludeDisposableCaches: Bool = true,
         autoOffloadNewApps: Bool = false,
+        autoStageCLITools: Bool = true,
         ignoredAutoOffloadApps: [String] = [],
         apps: [ManagedApp] = [],
+        cliApps: [ManagedCLIApp] = [],
         managedFolders: [ManagedFolder] = []
     ) {
         self.version = version
         self.defaultGraceSeconds = defaultGraceSeconds
+        self.cliGraceSeconds = cliGraceSeconds
         self.defaultDrivePath = defaultDrivePath
         self.placementPolicy = placementPolicy
         self.disabledDrivePaths = disabledDrivePaths
@@ -333,8 +501,10 @@ struct AppStageConfig: Codable {
         self.compressionMode = compressionMode
         self.excludeDisposableCaches = excludeDisposableCaches
         self.autoOffloadNewApps = autoOffloadNewApps
+        self.autoStageCLITools = autoStageCLITools
         self.ignoredAutoOffloadApps = ignoredAutoOffloadApps
         self.apps = apps
+        self.cliApps = cliApps
         self.managedFolders = managedFolders
     }
 
@@ -342,6 +512,7 @@ struct AppStageConfig: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
         defaultGraceSeconds = try c.decodeIfPresent(Int.self, forKey: .defaultGraceSeconds) ?? 5
+        cliGraceSeconds = try c.decodeIfPresent(Int.self, forKey: .cliGraceSeconds) ?? 60
         defaultDrivePath = try c.decodeIfPresent(String.self, forKey: .defaultDrivePath)
         placementPolicy = try c.decodeIfPresent(DrivePlacementPolicy.self, forKey: .placementPolicy) ?? .defaultDrive
         disabledDrivePaths = try c.decodeIfPresent([String].self, forKey: .disabledDrivePaths) ?? []
@@ -349,8 +520,10 @@ struct AppStageConfig: Codable {
         compressionMode = try c.decodeIfPresent(CompressionMode.self, forKey: .compressionMode) ?? .balanced
         excludeDisposableCaches = try c.decodeIfPresent(Bool.self, forKey: .excludeDisposableCaches) ?? true
         autoOffloadNewApps = try c.decodeIfPresent(Bool.self, forKey: .autoOffloadNewApps) ?? false
+        autoStageCLITools = try c.decodeIfPresent(Bool.self, forKey: .autoStageCLITools) ?? true
         ignoredAutoOffloadApps = try c.decodeIfPresent([String].self, forKey: .ignoredAutoOffloadApps) ?? []
         apps = try c.decodeIfPresent([ManagedApp].self, forKey: .apps) ?? []
+        cliApps = try c.decodeIfPresent([ManagedCLIApp].self, forKey: .cliApps) ?? []
         managedFolders = try c.decodeIfPresent([ManagedFolder].self, forKey: .managedFolders) ?? []
     }
 }
@@ -378,6 +551,28 @@ struct StagedFileRecord: Codable, Hashable, Identifiable {
 struct AppStagePersistedState: Codable {
     var apps: [String: PersistedAppState] = [:]
     var stagedFiles: [String: StagedFileRecord] = [:]
+    var stagedCLIs: [String: PersistedCLIState] = [:]
+
+    enum CodingKeys: String, CodingKey {
+        case apps, stagedFiles, stagedCLIs
+    }
+
+    init(
+        apps: [String: PersistedAppState] = [:],
+        stagedFiles: [String: StagedFileRecord] = [:],
+        stagedCLIs: [String: PersistedCLIState] = [:]
+    ) {
+        self.apps = apps
+        self.stagedFiles = stagedFiles
+        self.stagedCLIs = stagedCLIs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        apps = try c.decodeIfPresent([String: PersistedAppState].self, forKey: .apps) ?? [:]
+        stagedFiles = try c.decodeIfPresent([String: StagedFileRecord].self, forKey: .stagedFiles) ?? [:]
+        stagedCLIs = try c.decodeIfPresent([String: PersistedCLIState].self, forKey: .stagedCLIs) ?? [:]
+    }
 }
 
 // MARK: - Live UI Statuses
@@ -432,7 +627,13 @@ struct DriveSpeedResult: Equatable {
 struct StubRequest: Codable {
     var action: String
     var app: String?
+    var cliId: String?
     var path: String?
+    var invokedAs: String?
     var urls: [String]?
+    var args: [String]?
+    var callerPid: Int32?
     var openAfterStage: Bool?
+    var launch: Bool?
+    var probeOnly: Bool?
 }
