@@ -7,7 +7,7 @@ struct MenuBarPopoverView: View {
     private var activeApps: [ManagedApp] {
         engine.apps.filter { app in
             switch engine.statuses[app.appFileName] {
-            case .activeOnNVMe, .waitingGrace, .staging, .offloading:
+            case .activeOnNVMe, .heldByHost, .waitingGrace, .staging, .offloading:
                 return true
             default:
                 return false
@@ -18,7 +18,7 @@ struct MenuBarPopoverView: View {
     private var activeCLIs: [ManagedCLIApp] {
         engine.cliApps.filter { cli in
             switch engine.cliStatuses[cli.id] {
-            case .activeOnNVMe, .waitingGrace, .staging, .offloading:
+            case .activeOnNVMe, .heldByHost, .waitingGrace, .staging, .offloading:
                 return true
             default:
                 return false
@@ -152,12 +152,27 @@ struct MenuBarPopoverView: View {
             }
 
             // Loaded on Mac SSD Section (Active Apps + Active CLIs + Boosted Folders)
-            if !activeApps.isEmpty || !activeCLIs.isEmpty || !engine.stagedFiles.isEmpty {
+            if !activeApps.isEmpty || !activeCLIs.isEmpty || !engine.stagedFiles.isEmpty || engine.isT3CodeHoldActive {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("LOADED ON MAC SSD")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
+                    HStack {
+                        Text("LOADED ON MAC SSD")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if engine.isT3CodeHoldActive {
+                            HStack(spacing: 4) {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 8.5))
+                                Text("T3 Code Hold")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.indigo)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.indigo.opacity(0.12), in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 4)
 
                     ForEach(activeApps) { app in
                         let st = engine.statuses[app.appFileName] ?? .activeOnNVMe
@@ -190,22 +205,26 @@ struct MenuBarPopoverView: View {
 
                     ForEach(activeCLIs) { cli in
                         let st = engine.cliStatuses[cli.id] ?? .activeOnNVMe
+                        let isHeld: Bool = {
+                            if case .heldByHost = st { return true }
+                            return false
+                        }()
                         HStack(spacing: 8) {
-                            Image(systemName: "terminal.fill")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.blue)
+                            Image(systemName: isHeld ? "lock.fill" : "terminal.fill")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(isHeld ? .indigo : .blue)
                                 .frame(width: 22, height: 22)
-                                .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .background((isHeld ? Color.indigo : Color.blue).opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(cli.name)
                                     .font(.system(size: 12, weight: .medium))
                                     .lineLimit(1)
                                 Text("\(st.label) · \(cli.driveName)")
                                     .font(.system(size: 10.5))
-                                    .foregroundStyle(.blue)
+                                    .foregroundStyle(isHeld ? .indigo : .blue)
                             }
                             Spacer()
-                            if case .activeOnNVMe = st {
+                            if case .activeOnNVMe = st, !engine.isT3CodeHoldActive {
                                 Button("Offload") {
                                     engine.offloadCLI(cliId: cli.id)
                                 }
@@ -215,7 +234,7 @@ struct MenuBarPopoverView: View {
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
-                        .background(Color.blue.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background((isHeld ? Color.indigo : Color.blue).opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
 
                     ForEach(engine.stagedFiles) { rec in

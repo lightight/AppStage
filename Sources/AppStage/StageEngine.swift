@@ -34,7 +34,14 @@ final class StageEngine: ObservableObject {
     @Published var excludeDisposableCaches: Bool = true
     @Published var autoOffloadNewApps: Bool = false
     @Published var autoStageCLITools: Bool = true
+    @Published var keepToolsOnSSDWhileT3CodeOpen: Bool = true
+    @Published var isT3CodeOpenNow: Bool = false
     @Published var launchAtLogin: Bool = false
+
+    /// True whenever T3 Code is open and configured to hold staged CLI/agent tools on Mac SSD.
+    var isT3CodeHoldActive: Bool {
+        keepToolsOnSSDWhileT3CodeOpen && isT3CodeOpenNow
+    }
 
     // Paths
     let supportDir: String
@@ -96,6 +103,7 @@ final class StageEngine: ObservableObject {
     private var binDebounceWorkItem: DispatchWorkItem?
     private var inFlight = Set<String>()
     private var offloadingKeys = Set<String>()
+    private var forcedOffloadingKeys = Set<String>()
     private var syncWaiters: [String: [SyncWaiter]] = [:]
     private var leasedAppPIDs: [String: Set<Int32>] = [:]
     private var leasedCLIPIDs: [String: Set<Int32>] = [:]
@@ -279,13 +287,22 @@ final class StageEngine: ObservableObject {
     // MARK: - Lifecycle
 
     func start() {
-        log("AppStage 2.1.1 starting...")
+        log("AppStage 2.2.0 starting...")
         loadConfig()
         loadState()
         launchAtLogin = FileManager.default.fileExists(atPath: launchAgentPath)
+        isT3CodeOpenNow = isT3CodeOpen()
+        if isT3CodeHoldActive {
+            log("T3 Code is open — holding staged CLI & agent tools on Mac SSD until T3 Code closes")
+        }
         refreshAllAsync()
         syncInitialStatuses()
-        refreshAndSyncCLIToolsAsync()
+        refreshAndSyncCLIToolsAsync { [weak self] _, _ in
+            guard let self else { return }
+            if self.isT3CodeHoldActive {
+                self.stageT3CodeDirectToolsIfNeeded()
+            }
+        }
         startUnixSocketServer()
         registerWorkspaceObservers()
         startApplicationsWatcher()
@@ -370,6 +387,7 @@ final class StageEngine: ObservableObject {
         self.excludeDisposableCaches = cfg.excludeDisposableCaches
         self.autoOffloadNewApps = cfg.autoOffloadNewApps
         self.autoStageCLITools = cfg.autoStageCLITools
+        self.keepToolsOnSSDWhileT3CodeOpen = cfg.keepToolsOnSSDWhileT3CodeOpen
         self.ignoredAutoOffloadApps = Set(cfg.ignoredAutoOffloadApps)
         if let dp = cfg.defaultDrivePath, !dp.isEmpty {
             self.selectedDrivePath = dp
@@ -394,6 +412,7 @@ final class StageEngine: ObservableObject {
             excludeDisposableCaches: excludeDisposableCaches,
             autoOffloadNewApps: autoOffloadNewApps,
             autoStageCLITools: autoStageCLITools,
+            keepToolsOnSSDWhileT3CodeOpen: keepToolsOnSSDWhileT3CodeOpen,
             ignoredAutoOffloadApps: ignoredSnapshot,
             apps: apps,
             cliApps: cliApps,
@@ -419,6 +438,177 @@ final class StageEngine: ObservableObject {
                 for cli in self.cliApps {
                     self.restoreShimsForCLI(cli)
                 }
+            }
+        }
+    }
+
+    func setKeepToolsOnSSDWhileT3CodeOpen(_ enabled: Bool) {
+        keepToolsOnSSDWhileT3CodeOpen = enabled
+        saveConfig()
+        let openNow = isT3CodeOpen()
+        isT3CodeOpenNow = openNow
+        if enabled && openNow {
+            log("Enabled T3 Code hold — keeping staged CLI & agent tools on Mac SSD while T3 Code is open")
+            applyT3CodeHoldNow()
+            stageT3CodeDirectToolsIfNeeded()
+        } else if !enabled {
+            log("Disabled T3 Code hold — resuming normal idle offload for CLI tools")
+            reconcileStagedCLIs()
+        }
+    }
+
+    /// Detects whether T3 Code desktop app (Release or Beta) is currently open.
+    func isT3CodeApplication(_ app: NSRunningApplication) -> Bool {
+        if app.executableURL?.lastPathComponent == "AppStageStub" { return false }
+        if let bid = app.bundleIdentifier?.lowercased(),
+           bid == "com.t3tools.t3code" || bid.hasPrefix("com.t3tools.t3code.") {
+            return true
+        }
+        if let fileName = app.bundleURL?.lastPathComponent.lowercased(),
+           fileName == "t3 code.app" || fileName == "t3 code (beta).app" || (fileName.hasPrefix("t3 code ") && fileName.hasSuffix(".app")) {
+            return true
+        }
+        return false
+    }
+
+    func isT3CodeOpen() -> Bool {
+        for running in NSWorkspace.shared.runningApplications {
+            if isT3CodeApplication(running) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isT3CodeManagedApp(_ app: ManagedApp) -> Bool {
+        let bid = app.bundleIdentifier.lowercased()
+        let fn = app.appFileName.lowercased()
+        return bid == "com.t3tools.t3code"
+            || bid.hasPrefix("com.t3tools.t3code.")
+            || fn == "t3 code.app"
+            || fn == "t3 code (beta).app"
+            || (fn.hasPrefix("t3 code ") && fn.hasSuffix(".app"))
+    }
+
+    /// Immediately cancels all CLI grace timers and any in-flight CLI offloads, marking staged CLIs as held for T3 Code.
+    private func applyT3CodeHoldNow() {
+        let applyMain = { [weak self] in
+            guard let self else { return }
+            let timerKeys = Array(self.cliGraceTimers.keys)
+            for id in timerKeys {
+                self.cancelCLIGraceTimer(for: id)
+            }
+            self.stateLock.lock()
+            let activeOffloads = self.offloadingKeys.filter { $0.hasPrefix("cli:") && !self.forcedOffloadingKeys.contains($0) }
+            let stagedIds = Set(self.persistedState.stagedCLIs.filter { $0.value.isStagedOnNVMe }.keys)
+            self.stateLock.unlock()
+
+            for key in activeOffloads {
+                self.cancelTransfer(key: key)
+            }
+            for cli in self.cliApps where !cli.pinnedToNVMe {
+                let nvmeRuntime = "\(self.cliStagingDir)/\(cli.id)/runtime"
+                let isStaged = stagedIds.contains(cli.id) || FileManager.default.fileExists(atPath: nvmeRuntime)
+                if isStaged {
+                    self.cliStatuses[cli.id] = self.isCLIRunning(cli) ? .activeOnNVMe : .heldByHost(hostName: "T3 Code")
+                }
+            }
+        }
+        if Thread.isMainThread {
+            applyMain()
+        } else {
+            DispatchQueue.main.async(execute: applyMain)
+        }
+    }
+
+    private func handleT3CodeStateChanged(isOpen: Bool) {
+        let updateMain = { [weak self] in
+            guard let self else { return }
+            let changed = (self.isT3CodeOpenNow != isOpen)
+            self.isT3CodeOpenNow = isOpen
+            if isOpen {
+                if self.keepToolsOnSSDWhileT3CodeOpen {
+                    if changed {
+                        self.log("T3 Code opened — holding staged CLI & agent tools on Mac SSD until T3 Code closes")
+                    }
+                    self.applyT3CodeHoldNow()
+                    self.stageT3CodeDirectToolsIfNeeded()
+                }
+            } else {
+                if changed && self.keepToolsOnSSDWhileT3CodeOpen {
+                    self.log("T3 Code closed — resuming automatic idle offload for staged CLI tools")
+                }
+                self.reconcileStagedCLIs()
+            }
+        }
+        if Thread.isMainThread {
+            updateMain()
+        } else {
+            DispatchQueue.main.async(execute: updateMain)
+        }
+    }
+
+    /// Reads `~/.t3/userdata/settings.json` to check if a specific provider (e.g. `zcode`) is enabled.
+    private func isT3CodeProviderEnabled(_ providerKey: String) -> Bool {
+        let path = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.t3/userdata/settings.json"
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let instances = root["providerInstances"] as? [String: Any] else {
+            return false
+        }
+        for (k, v) in instances {
+            guard let dict = v as? [String: Any] else { continue }
+            let enabled = (dict["enabled"] as? Bool) ?? true
+            if !enabled { continue }
+            let driver = (dict["driver"] as? String)?.lowercased() ?? ""
+            if k.lowercased() == providerKey.lowercased() || driver == providerKey.lowercased() {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Auto-stages T3 Code's direct-path external tools (invoked directly from `~/.t3/tools/*` or Node adapters without `~/.local/bin` shims)
+    /// whenever T3 Code is open and Mac SSD has comfortable free headroom (>= 4 GB after staging).
+    private func stageT3CodeDirectToolsIfNeeded() {
+        guard isT3CodeHoldActive && autoStageCLITools else { return }
+        stubUpgradeQueue.async { [weak self] in
+            guard let self, self.isT3CodeHoldActive else { return }
+            var candidateIds = ["t3-copilot", "t3-chrome-headless", "t3-expo-device-hub"]
+            if self.isT3CodeProviderEnabled("zcode") {
+                candidateIds.append("zcode-acp")
+            }
+
+            let minHeadroom: Int64 = 4 * 1024 * 1024 * 1024
+            for id in candidateIds {
+                guard self.isT3CodeHoldActive else { return }
+                guard let cli = self.cliApps.first(where: { $0.id == id }) else { continue }
+
+                self.stateLock.lock()
+                let alreadyStaged = self.persistedState.stagedCLIs[id]?.isStagedOnNVMe == true
+                let busy = self.inFlight.contains("cli:\(id)")
+                self.stateLock.unlock()
+                if alreadyStaged || busy { continue }
+
+                let freeBytes = DriveManager.internalStorage().freeBytes
+                let needed = max(cli.estimatedBytes, 256 * 1024 * 1024)
+                guard freeBytes >= needed + minHeadroom else {
+                    self.log("Skipped pre-staging \(cli.name) for T3 Code: low Mac SSD headroom (\(ByteCountFormatter.string(fromByteCount: freeBytes, countStyle: .file)) free)")
+                    continue
+                }
+
+                let sem = DispatchSemaphore(value: 0)
+                self.stageCLISync(
+                    cliId: id,
+                    requestedTarget: nil,
+                    invokedAs: id,
+                    callerPid: nil,
+                    probeOnly: false,
+                    onProgress: nil
+                ) { _, _ in
+                    sem.signal()
+                }
+                sem.wait()
             }
         }
     }
@@ -1371,8 +1561,17 @@ final class StageEngine: ObservableObject {
         }
         for otherCLI in cliApps where otherCLI.id != excludingCLI {
             let uses = otherCLI.dataDirs.contains { $0.slug.lowercased() == targetSlug || $0.symlinkPath.lowercased() == targetSym }
-            if uses && (otherCLI.pinnedToNVMe || isCLIRunning(otherCLI)) {
+            guard uses else { continue }
+            if otherCLI.pinnedToNVMe || isCLIRunning(otherCLI) {
                 return true
+            }
+            if isT3CodeHoldActive {
+                stateLock.lock()
+                let staged = persistedState.stagedCLIs[otherCLI.id]?.isStagedOnNVMe == true
+                stateLock.unlock()
+                if staged {
+                    return true
+                }
             }
         }
         return false
@@ -1444,6 +1643,13 @@ final class StageEngine: ObservableObject {
             return true
         }
 
+        // First-class T3 Code safety: also keep T3 Code staged while its server child or resource monitor is active
+        if isT3CodeManagedApp(app), !isStubBundle(at: app.activeAppPath) {
+            if pgrepMatches("t3-resource-monitor") || pgrepMatches("T3 Code.*app\\.asar/apps/server") {
+                return true
+            }
+        }
+
         // Check staged or symlinked data dirs (crucial for Discord Phoenix!)
         for dd in app.dataDirs {
             let localData = "\(dataStagingDir)/\(dd.slug)/"
@@ -1488,7 +1694,7 @@ final class StageEngine: ObservableObject {
             if cli.pinnedToNVMe {
                 initialCLI[cli.id] = .pinnedOnNVMe
             } else if persistedState.stagedCLIs[cli.id]?.isStagedOnNVMe == true {
-                initialCLI[cli.id] = .activeOnNVMe
+                initialCLI[cli.id] = isT3CodeHoldActive ? .heldByHost(hostName: "T3 Code") : .activeOnNVMe
             } else {
                 initialCLI[cli.id] = .offloaded
             }
@@ -1990,7 +2196,8 @@ final class StageEngine: ObservableObject {
                 if fm.fileExists(atPath: appAAR) {
                     let aarM = mtime(appAAR) ?? .distantPast
                     let plistM = mtime("\(app.activeAppPath)/Contents/Info.plist") ?? .distantPast
-                    needPack = plistM > aarM
+                    let asarM = mtime("\(app.activeAppPath)/Contents/Resources/app.asar") ?? .distantPast
+                    needPack = max(plistM, asarM) > aarM
                 } else {
                     needPack = true
                 }
@@ -3872,8 +4079,10 @@ final class StageEngine: ObservableObject {
         for app in apps where !app.pinnedToNVMe && !isAppRunning(app) {
             offloadApp(appFileName: app.appFileName)
         }
-        for cli in cliApps where !cli.pinnedToNVMe && !isCLIRunning(cli) {
-            offloadCLI(cliId: cli.id)
+        if !isT3CodeHoldActive {
+            for cli in cliApps where !cli.pinnedToNVMe && !isCLIRunning(cli) {
+                offloadCLI(cliId: cli.id)
+            }
         }
         stateLock.lock()
         let files = Array(persistedState.stagedFiles.values)
@@ -3888,6 +4097,18 @@ final class StageEngine: ObservableObject {
     private func registerWorkspaceObservers() {
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let running = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            if self.isT3CodeApplication(running) {
+                self.handleT3CodeStateChanged(isOpen: true)
+            }
+        }
+
+        nc.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification,
             object: nil,
             queue: .main
@@ -3898,6 +4119,16 @@ final class StageEngine: ObservableObject {
             if running.executableURL?.lastPathComponent == "AppStageStub" { return }
             let bid = running.bundleIdentifier
             let urlPath = running.bundleURL?.path
+
+            if self.isT3CodeApplication(running) {
+                // Brief debounce so T3 Code update/patch restarts don't trigger a spurious offload wave
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                    guard let self else { return }
+                    if !self.isT3CodeOpen() {
+                        self.handleT3CodeStateChanged(isOpen: false)
+                    }
+                }
+            }
 
             if let app = self.apps.first(where: {
                 ($0.bundleIdentifier == bid) || ($0.activeAppPath == urlPath)
@@ -4620,7 +4851,7 @@ final class StageEngine: ObservableObject {
                         if cli.pinnedToNVMe {
                             self.cliStatuses[cli.id] = .pinnedOnNVMe
                         } else if self.persistedState.stagedCLIs[cli.id]?.isStagedOnNVMe == true {
-                            self.cliStatuses[cli.id] = .activeOnNVMe
+                            self.cliStatuses[cli.id] = self.isT3CodeHoldActive ? .heldByHost(hostName: "T3 Code") : .activeOnNVMe
                         } else {
                             self.cliStatuses[cli.id] = .offloaded
                         }
@@ -4717,6 +4948,10 @@ final class StageEngine: ObservableObject {
 
     private func scheduleCLIGraceOffload(for cli: ManagedCLIApp) {
         cancelCLIGraceTimer(for: cli.id)
+        if isT3CodeHoldActive {
+            setCLIStatus(cli.id, cli.pinnedToNVMe ? .pinnedOnNVMe : (isCLIRunning(cli) ? .activeOnNVMe : .heldByHost(hostName: "T3 Code")))
+            return
+        }
         var remaining = max(5, cliGraceSeconds)
         setCLIStatus(cli.id, .waitingGrace(secondsLeft: remaining))
         log("\(cli.name) idle — freeing Mac SSD space in \(remaining)s")
@@ -4725,6 +4960,11 @@ final class StageEngine: ObservableObject {
         timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
+            if self.isT3CodeHoldActive {
+                self.cancelCLIGraceTimer(for: cli.id)
+                self.setCLIStatus(cli.id, cli.pinnedToNVMe ? .pinnedOnNVMe : (self.isCLIRunning(cli) ? .activeOnNVMe : .heldByHost(hostName: "T3 Code")))
+                return
+            }
             if self.isCLIRunning(cli) {
                 self.cancelCLIGraceTimer(for: cli.id)
                 self.setCLIStatus(cli.id, cli.pinnedToNVMe ? .pinnedOnNVMe : .activeOnNVMe)
@@ -4755,6 +4995,8 @@ final class StageEngine: ObservableObject {
         } else {
             if isCLIRunning(cli) {
                 setCLIStatus(cliId, .activeOnNVMe)
+            } else if isT3CodeHoldActive {
+                setCLIStatus(cliId, .heldByHost(hostName: "T3 Code"))
             } else {
                 offloadCLI(cliId: cliId)
             }
@@ -4815,6 +5057,10 @@ final class StageEngine: ObservableObject {
                 }
                 return nil
             case "symlinkDir":
+                // Directory-only external tool bundle (e.g. ~/.t3/tools/* without ~/.local/bin shims)
+                if cli.shimPaths.isEmpty && cli.runtimeRelativeExec == nil {
+                    return fm.fileExists(atPath: nvmeRuntimeRoot) ? nvmeRuntimeRoot : nil
+                }
                 // Because runtimeSymlinkPath now points to nvmeRuntimeRoot, resolving effectiveLogicalTarget lands on NVMe!
                 let resolved = (effectiveLogicalTarget as NSString).resolvingSymlinksInPath
                 if resolved.hasPrefix(nvmeRuntimeRoot) && fm.isExecutableFile(atPath: resolved) {
@@ -4889,11 +5135,14 @@ final class StageEngine: ObservableObject {
         stateLock.lock()
         if inFlight.contains(key) {
             if offloadingKeys.contains(key) {
-                // Cancel non-destructive offload (NVMe copy stays intact!), then retry once offload exits
+                // Cancel non-destructive offload (NVMe copy stays intact!), resuming first if SIGSTOP'd, then retry
                 cancelledKeys.insert(key)
                 let proc = activeProcesses[key]
                 stateLock.unlock()
-                proc?.terminate()
+                if let proc, proc.isRunning {
+                    resumeProcessTree(pid: proc.processIdentifier)
+                    proc.terminate()
+                }
                 workQueue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                     self?.stageCLISync(
                         cliId: cliId,
@@ -5228,7 +5477,10 @@ final class StageEngine: ObservableObject {
 
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(t0))
             self.log("Loaded CLI \(cli.name) to Mac SSD in \(elapsed)s (data dirs: \(stagedSlugs.count))")
-            self.setCLIStatus(cli.id, cli.pinnedToNVMe ? .pinnedOnNVMe : .activeOnNVMe)
+            let postStatus: AppLiveStatus = cli.pinnedToNVMe
+                ? .pinnedOnNVMe
+                : ((callerPid == nil && self.isT3CodeHoldActive) ? .heldByHost(hostName: "T3 Code") : .activeOnNVMe)
+            self.setCLIStatus(cli.id, postStatus)
 
             completedOK = true
             completionPayload = ["ok": true, "execPath": execPath]
@@ -5414,6 +5666,11 @@ final class StageEngine: ObservableObject {
     func offloadCLI(cliId: String, force: Bool = false) {
         guard let cli = cliApps.first(where: { $0.id == cliId }) else { return }
         if cli.pinnedToNVMe && !force { return }
+        if !force && isT3CodeHoldActive {
+            cancelCLIGraceTimer(for: cli.id)
+            setCLIStatus(cli.id, isCLIRunning(cli) ? .activeOnNVMe : .heldByHost(hostName: "T3 Code"))
+            return
+        }
         if isCLIRunning(cli) { return }
 
         let key = "cli:\(cli.id)"
@@ -5439,6 +5696,7 @@ final class StageEngine: ObservableObject {
         }
         inFlight.insert(key)
         offloadingKeys.insert(key)
+        if force { forcedOffloadingKeys.insert(key) }
         stateLock.unlock()
         clearCancelled(key)
 
@@ -5449,6 +5707,7 @@ final class StageEngine: ObservableObject {
             stateLock.lock()
             inFlight.remove(key)
             offloadingKeys.remove(key)
+            forcedOffloadingKeys.remove(key)
             stateLock.unlock()
             log("Delaying CLI offload of \(cli.name): external drive not mounted")
             return
@@ -5472,6 +5731,7 @@ final class StageEngine: ObservableObject {
                 self.stateLock.lock()
                 self.inFlight.remove(key)
                 self.offloadingKeys.remove(key)
+                self.forcedOffloadingKeys.remove(key)
                 self.stateLock.unlock()
                 self.removeTransfer(id: key)
                 self.refreshDiskSpace()
@@ -5480,8 +5740,17 @@ final class StageEngine: ObservableObject {
             let t0 = Date()
             self.log("Offloading CLI \(cli.name) back to \(cli.driveName)...")
 
-            if self.isCLIRunning(cli) || self.isCancelled(key) {
-                self.setCLIStatus(cli.id, .activeOnNVMe)
+            let shouldAbortOffload: () -> Bool = {
+                self.isCLIRunning(cli) || self.isCancelled(key) || (!force && self.isT3CodeHoldActive)
+            }
+            let abortStatus: () -> AppLiveStatus = {
+                if cli.pinnedToNVMe { return .pinnedOnNVMe }
+                if self.isCLIRunning(cli) { return .activeOnNVMe }
+                return self.isT3CodeHoldActive ? .heldByHost(hostName: "T3 Code") : .activeOnNVMe
+            }
+
+            if shouldAbortOffload() {
+                self.setCLIStatus(cli.id, abortStatus())
                 return
             }
 
@@ -5504,8 +5773,8 @@ final class StageEngine: ObservableObject {
                         log: { self.log($0) }
                     )
                 }
-                guard synced, !self.isCancelled(key), !self.isCLIRunning(cli) else {
-                    self.setCLIStatus(cli.id, .activeOnNVMe)
+                guard synced, !shouldAbortOffload() else {
+                    self.setCLIStatus(cli.id, abortStatus())
                     return
                 }
                 let sidecar = self.fastSidecarPaths(for: srcDir)
@@ -5525,23 +5794,23 @@ final class StageEngine: ObservableObject {
                 if packed {
                     self.saveFastSidecarMeta(for: srcDir)
                 }
-                if self.isCancelled(key) || self.isCLIRunning(cli) {
-                    self.setCLIStatus(cli.id, .activeOnNVMe)
+                if shouldAbortOffload() {
+                    self.setCLIStatus(cli.id, abortStatus())
                     return
                 }
                 if ArchiveTransfer.atomicSymlink(target: srcDir, at: symPath) {
                     ArchiveTransfer.forceRemove(nvmeRuntimeRoot)
                 }
             } else if cli.stagingMode == "singleFile" || cli.stagingMode == "bundleDir" {
-                if !self.isCancelled(key) && !self.isCLIRunning(cli) {
+                if !shouldAbortOffload() {
                     ArchiveTransfer.forceRemove(nvmeRuntimeRoot)
                 }
             }
 
             // 2. Sync & offload linked data dirs (respecting shared leases like ~/.cursor with Cursor.app!)
             for dd in cli.dataDirs {
-                if self.isCancelled(key) || self.isCLIRunning(cli) {
-                    self.setCLIStatus(cli.id, .activeOnNVMe)
+                if shouldAbortOffload() {
+                    self.setCLIStatus(cli.id, abortStatus())
                     return
                 }
                 if self.isSharedDataDirInUse(dd, excludingCLI: cli.id) {
@@ -5568,8 +5837,8 @@ final class StageEngine: ObservableObject {
                             log: { self.log($0) }
                         )
                     }
-                    guard ok, !self.isCancelled(key), !self.isCLIRunning(cli) else {
-                        self.setCLIStatus(cli.id, .activeOnNVMe)
+                    guard ok, !shouldAbortOffload() else {
+                        self.setCLIStatus(cli.id, abortStatus())
                         return
                     }
                     try? fm.createDirectory(atPath: dd.coldPath, withIntermediateDirectories: true)
@@ -5592,8 +5861,8 @@ final class StageEngine: ObservableObject {
                             log: { self.log($0) }
                         )
                     }
-                    guard synced, !self.isCancelled(key), !self.isCLIRunning(cli) else {
-                        self.setCLIStatus(cli.id, .activeOnNVMe)
+                    guard synced, !shouldAbortOffload() else {
+                        self.setCLIStatus(cli.id, abortStatus())
                         return
                     }
                     let sidecar = self.fastSidecarPaths(for: dd.coldPath)
@@ -5613,8 +5882,8 @@ final class StageEngine: ObservableObject {
                     if packed {
                         self.saveFastSidecarMeta(for: dd.coldPath)
                     }
-                    if self.isCancelled(key) || self.isCLIRunning(cli) {
-                        self.setCLIStatus(cli.id, .activeOnNVMe)
+                    if shouldAbortOffload() {
+                        self.setCLIStatus(cli.id, abortStatus())
                         return
                     }
                     if ArchiveTransfer.atomicSymlink(target: dd.coldPath, at: dd.symlinkPath) {
@@ -5635,18 +5904,49 @@ final class StageEngine: ObservableObject {
     }
 
     func reconcileStagedCLIs() {
+        let openNow = isT3CodeOpen()
+        if openNow != isT3CodeOpenNow {
+            isT3CodeOpenNow = openNow
+            if openNow && keepToolsOnSSDWhileT3CodeOpen {
+                log("Detected T3 Code open — holding staged CLI & agent tools on Mac SSD")
+                applyT3CodeHoldNow()
+                stageT3CodeDirectToolsIfNeeded()
+            }
+        }
+
+        let holdActive = isT3CodeHoldActive
         let currentCLIs = cliApps
         guard !currentCLIs.isEmpty else { return }
 
         for cli in currentCLIs {
             if cli.pinnedToNVMe { continue }
-            if cliGraceTimers[cli.id] != nil { continue }
 
             let key = "cli:\(cli.id)"
             stateLock.lock()
             let busy = inFlight.contains(key)
+            let isOffloading = offloadingKeys.contains(key)
+            let isForcedOffload = forcedOffloadingKeys.contains(key)
             let stagedRec = persistedState.stagedCLIs[cli.id]
             stateLock.unlock()
+
+            if holdActive {
+                if cliGraceTimers[cli.id] != nil {
+                    cancelCLIGraceTimer(for: cli.id)
+                }
+                if isOffloading && !isForcedOffload {
+                    cancelTransfer(key: key)
+                    continue
+                }
+                if busy { continue }
+                let nvmeRuntime = "\(cliStagingDir)/\(cli.id)/runtime"
+                let hasStaged = (stagedRec?.isStagedOnNVMe == true) || FileManager.default.fileExists(atPath: nvmeRuntime)
+                if hasStaged {
+                    setCLIStatus(cli.id, isCLIRunning(cli) ? .activeOnNVMe : .heldByHost(hostName: "T3 Code"))
+                }
+                continue
+            }
+
+            if cliGraceTimers[cli.id] != nil { continue }
             if busy { continue }
 
             let nvmeRuntime = "\(cliStagingDir)/\(cli.id)/runtime"
@@ -5859,7 +6159,9 @@ final class StageEngine: ObservableObject {
             }
             sendJSONLine([
                 "ok": true,
-                "version": "2.1.1",
+                "version": "2.2.0",
+                "t3CodeOpen": isT3CodeOpenNow,
+                "t3CodeHoldActive": isT3CodeHoldActive,
                 "activeApps": activeAppNames,
                 "activeCLIs": activeCLIs,
                 "stagedFiles": activeFiles,

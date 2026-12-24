@@ -649,6 +649,18 @@ enum DriveManager {
         let bidClean = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         let bidLower = (!bidClean.isEmpty && !bidClean.hasPrefix("com.unknown.")) ? bidClean.lowercased() : ""
 
+        // First-class data-folder aliases for T3 Code (Electron user-data-dir `t3code-v2`, updater caches, recovery dir).
+        // Note: `~/.t3` remains protected in `protectedDotDirs` so active SQLite DBs, scratch folders, and worktrees stay safe.
+        if bidLower == "com.t3tools.t3code" || bidLower.hasPrefix("com.t3tools.t3code.") {
+            expandedNameTokensLower.formUnion([
+                "t3code",
+                "t3code-v2",
+                "t3code-backend-recovery",
+                "t3code-updater",
+                "com.t3tools.t3code.shipit"
+            ])
+        }
+
         // Extract reverse-DNS vendor hint (e.g. "brave" from "com.brave.Browser", "kalkman" from "uk.co.kalkman.beamer")
         let vendorHint: String? = {
             guard !bidLower.isEmpty else { return nil }
@@ -1464,6 +1476,93 @@ enum DriveManager {
             )
             discoveredById[item.id] = mergeUserPrefs(item)
             claimedCommands.insert("dotnet")
+        }
+
+        // 1j. ZCode CLI / ACP server (`zcode-acp`, `zcode-acp-server`) — NVMe Node adapter with external `~/.zcode` data
+        let zcodeServerBin = fm.isExecutableFile(atPath: "/opt/homebrew/bin/zcode-acp-server")
+            ? "/opt/homebrew/bin/zcode-acp-server"
+            : (fm.isExecutableFile(atPath: "/opt/homebrew/bin/zcode-acp") ? "/opt/homebrew/bin/zcode-acp" : nil)
+        if let zcodeBin = zcodeServerBin,
+           let dd = makeDataMapping(symlinkPath: "\(home)/.zcode", slug: "cli-dot-zcode", label: "ZCode data") {
+            var shims: [String] = []
+            var targets: [String: String] = [:]
+            var cmds: [String] = []
+            for name in ["zcode-acp", "zcode-acp-server"] {
+                let brewPath = "/opt/homebrew/bin/\(name)"
+                if fm.isExecutableFile(atPath: brewPath) {
+                    let shim = "\(localBin)/\(name)"
+                    shims.append(shim)
+                    targets[shim] = brewPath
+                    cmds.append(name)
+                }
+            }
+            let item = ManagedCLIApp(
+                id: "zcode-acp",
+                name: "ZCode CLI",
+                commands: cmds,
+                shimPaths: shims,
+                shimTargets: targets,
+                sourceExecutablePath: zcodeBin,
+                stagingMode: "dataOnly",
+                runtimeSourceDir: nil,
+                runtimeSymlinkPath: nil,
+                runtimeRelativeExec: nil,
+                dataDirs: [dd],
+                stageDataDirs: true,
+                pinnedToNVMe: false,
+                autoOffload: true,
+                estimatedBytes: estimateBytes(execPath: zcodeBin, runtimeDir: nil, dataDirs: [dd])
+            )
+            discoveredById[item.id] = mergeUserPrefs(item)
+            for c in cmds { claimedCommands.insert(c) }
+        }
+
+        // 1k. T3 Code External Tools (`~/.t3/tools/*` symlinked to external drives — auto-staged & held while T3 Code is open)
+        func resolveSymlinkDirTarget(symlinkPath: String, existingId: String) -> String? {
+            guard let dest = try? fm.destinationOfSymbolicLink(atPath: symlinkPath) else { return nil }
+            let resolved = dest.hasPrefix("/")
+                ? (dest as NSString).standardizingPath
+                : (((symlinkPath as NSString).deletingLastPathComponent as NSString).appendingPathComponent(dest) as NSString).standardizingPath
+            if isExternalPath(resolved) {
+                return resolved
+            }
+            if resolved.contains("/Application Support/AppStage/"),
+               let prevExt = existingById[existingId]?.runtimeSourceDir,
+               isExternalPath(prevExt) {
+                return prevExt
+            }
+            return nil
+        }
+
+        let t3ToolSpecs: [(id: String, name: String, commandTag: String, subPath: String)] = [
+            ("t3-copilot", "GitHub Copilot CLI", "copilot", "github-copilot-cli"),
+            ("t3-chrome-headless", "T3 Code Browser", "t3-browser", "chrome-headless-shell"),
+            ("t3-expo-device-hub", "T3 Device Hub", "t3-device-hub", "expo-device-hub")
+        ]
+        for spec in t3ToolSpecs {
+            let symPath = "\(home)/.t3/tools/\(spec.subPath)"
+            guard let extTarget = resolveSymlinkDirTarget(symlinkPath: symPath, existingId: spec.id) else {
+                continue
+            }
+            let item = ManagedCLIApp(
+                id: spec.id,
+                name: spec.name,
+                commands: [spec.commandTag],
+                shimPaths: [],
+                shimTargets: [:],
+                sourceExecutablePath: symPath,
+                stagingMode: "symlinkDir",
+                runtimeSourceDir: extTarget,
+                runtimeSymlinkPath: symPath,
+                runtimeRelativeExec: nil,
+                dataDirs: [],
+                stageDataDirs: false,
+                pinnedToNVMe: false,
+                autoOffload: true,
+                estimatedBytes: estimateBytes(execPath: extTarget, runtimeDir: extTarget, dataDirs: [])
+            )
+            discoveredById[item.id] = mergeUserPrefs(item)
+            claimedCommands.insert(spec.commandTag)
         }
 
         // --- 2. Auto-discover ANY remaining external executables in ~/.local/bin, ~/go/bin, /opt/homebrew/bin ---

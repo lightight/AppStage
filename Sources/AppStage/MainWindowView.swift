@@ -1675,6 +1675,14 @@ private struct AppsView: View {
                                     .padding(.vertical, 2)
                                     .background(Color.blue.opacity(0.12), in: Capsule())
                             }
+                            if engine.isT3CodeHoldActive {
+                                Label("T3 Code Open · Held on SSD", systemImage: "lock.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.indigo)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.indigo.opacity(0.12), in: Capsule())
+                            }
                             Spacer()
                             Button("Rescan CLIs") {
                                 engine.refreshAndSyncCLIToolsAsync()
@@ -1766,6 +1774,7 @@ private struct ManagedAppRow: View {
         case .offloaded: return .green
         case .staging, .offloading: return .orange
         case .activeOnNVMe: return .blue
+        case .heldByHost: return .indigo
         case .waitingGrace: return .orange
         case .pinnedOnNVMe: return .purple
         case .error: return .red
@@ -1898,6 +1907,7 @@ private struct ManagedCLIRow: View {
         case .offloaded: return .green
         case .staging, .offloading: return .orange
         case .activeOnNVMe: return .blue
+        case .heldByHost: return .indigo
         case .waitingGrace: return .orange
         case .pinnedOnNVMe: return .purple
         case .error: return .red
@@ -1974,8 +1984,12 @@ private struct ManagedCLIRow: View {
                         engine.togglePinCLI(cliId: cli.id)
                     }
                     if case .activeOnNVMe = status {
-                        Button("Free Mac Space Now") {
-                            engine.offloadCLI(cliId: cli.id)
+                        Button(engine.isT3CodeHoldActive ? "Free Mac Space Now (Override Hold)" : "Free Mac Space Now") {
+                            engine.offloadCLI(cliId: cli.id, force: engine.isT3CodeHoldActive)
+                        }
+                    } else if case .heldByHost = status {
+                        Button("Free Mac Space Now (Override Hold)") {
+                            engine.offloadCLI(cliId: cli.id, force: true)
                         }
                     } else if case .offloaded = status {
                         Button("Load to Mac SSD Now") {
@@ -2351,6 +2365,19 @@ private struct DrivesSettingsView: View {
                             Toggle("", isOn: Binding(
                                 get: { engine.autoStageCLITools },
                                 set: { engine.setAutoStageCLITools($0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                        }
+                        Divider().padding(.leading, 14)
+
+                        SettingsRow(
+                            title: "Keep CLI & Agent Tools on Mac SSD While T3 Code is Open",
+                            subtitle: "Prevents Claude Code, Codex, OpenCode, Grok, Cursor Agent, Copilot, ZCode, and other CLI tools from offloading back to external drives until T3 Code quits"
+                        ) {
+                            Toggle("", isOn: Binding(
+                                get: { engine.keepToolsOnSSDWhileT3CodeOpen },
+                                set: { engine.setKeepToolsOnSSDWhileT3CodeOpen($0) }
                             ))
                             .labelsHidden()
                             .toggleStyle(.switch)

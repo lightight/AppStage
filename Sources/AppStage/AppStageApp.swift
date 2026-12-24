@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 @main
@@ -14,11 +15,15 @@ struct AppStageApp: App {
                 || engine.statuses.values.contains { $0.isBusy }
                 || engine.cliStatuses.values.contains { $0.isBusy }
             let activeCount = engine.statuses.values.filter {
-                if case .activeOnNVMe = $0 { return true }
-                return false
+                switch $0 {
+                case .activeOnNVMe, .heldByHost: return true
+                default: return false
+                }
             }.count + engine.cliStatuses.values.filter {
-                if case .activeOnNVMe = $0 { return true }
-                return false
+                switch $0 {
+                case .activeOnNVMe, .heldByHost: return true
+                default: return false
+                }
             }.count + engine.stagedFiles.count
             Image(systemName: anyBusy ? "arrow.triangle.2.circlepath.circle.fill"
                   : (activeCount > 0 ? "bolt.fill" : "externaldrive.fill"))
@@ -75,8 +80,57 @@ final class AppWindowController: NSObject, NSWindowDelegate {
 }
 
 final class AppStageDelegate: NSObject, NSApplicationDelegate {
+    private var instanceLockFD: Int32 = -1
+
+    /// Acquires an exclusive non-blocking process lock so LaunchAgent + `open /Applications/AppStage.app`
+    /// can never run two daemons concurrently against the same socket and external drives.
+    private func acquireSingleInstanceLock(isBackground: Bool) -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let dir = "\(home)/Library/Application Support/AppStage"
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let lockPath = "\(dir)/appstage.lock"
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR, 0o644)
+        guard fd >= 0 else { return true }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            Darwin.close(fd)
+            if !isBackground {
+                notifyExistingInstanceToOpenUI(socketPath: "\(dir)/appstage.sock")
+            }
+            return false
+        }
+        instanceLockFD = fd
+        return true
+    }
+
+    private func notifyExistingInstanceToOpenUI(socketPath: String) {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        let bytes = Array(socketPath.utf8)
+        guard bytes.count < maxLen else { return }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: maxLen) { cPtr in
+                for (i, b) in bytes.enumerated() { cPtr[i] = CChar(bitPattern: b) }
+                cPtr[bytes.count] = 0
+            }
+        }
+        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) }
+        }
+        guard rc == 0 else { return }
+        let msg = "{\"action\":\"open-ui\"}\n"
+        msg.withCString { _ = Darwin.write(fd, $0, strlen($0)) }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let isBackgroundLaunch = CommandLine.arguments.contains("--background")
+        guard acquireSingleInstanceLock(isBackground: isBackgroundLaunch) else {
+            exit(0)
+        }
         NSApp.setActivationPolicy(isBackgroundLaunch ? .accessory : .regular)
         setupMainMenu()
         StageEngine.shared.start()

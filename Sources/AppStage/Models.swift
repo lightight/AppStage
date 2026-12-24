@@ -451,6 +451,7 @@ struct AppStageConfig: Codable {
     var excludeDisposableCaches: Bool = true
     var autoOffloadNewApps: Bool = false
     var autoStageCLITools: Bool = true
+    var keepToolsOnSSDWhileT3CodeOpen: Bool = true
     var ignoredAutoOffloadApps: [String] = []
     var apps: [ManagedApp] = []
     var cliApps: [ManagedCLIApp] = []
@@ -468,6 +469,7 @@ struct AppStageConfig: Codable {
         case excludeDisposableCaches
         case autoOffloadNewApps
         case autoStageCLITools
+        case keepToolsOnSSDWhileT3CodeOpen
         case ignoredAutoOffloadApps
         case apps
         case cliApps
@@ -477,7 +479,7 @@ struct AppStageConfig: Codable {
     init(
         version: Int = 4,
         defaultGraceSeconds: Int = 5,
-        cliGraceSeconds: Int = 60,
+        cliGraceSeconds: Int = 180,
         defaultDrivePath: String? = nil,
         placementPolicy: DrivePlacementPolicy = .defaultDrive,
         disabledDrivePaths: [String] = [],
@@ -486,6 +488,7 @@ struct AppStageConfig: Codable {
         excludeDisposableCaches: Bool = true,
         autoOffloadNewApps: Bool = false,
         autoStageCLITools: Bool = true,
+        keepToolsOnSSDWhileT3CodeOpen: Bool = true,
         ignoredAutoOffloadApps: [String] = [],
         apps: [ManagedApp] = [],
         cliApps: [ManagedCLIApp] = [],
@@ -502,6 +505,7 @@ struct AppStageConfig: Codable {
         self.excludeDisposableCaches = excludeDisposableCaches
         self.autoOffloadNewApps = autoOffloadNewApps
         self.autoStageCLITools = autoStageCLITools
+        self.keepToolsOnSSDWhileT3CodeOpen = keepToolsOnSSDWhileT3CodeOpen
         self.ignoredAutoOffloadApps = ignoredAutoOffloadApps
         self.apps = apps
         self.cliApps = cliApps
@@ -512,7 +516,7 @@ struct AppStageConfig: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
         defaultGraceSeconds = try c.decodeIfPresent(Int.self, forKey: .defaultGraceSeconds) ?? 5
-        cliGraceSeconds = try c.decodeIfPresent(Int.self, forKey: .cliGraceSeconds) ?? 60
+        cliGraceSeconds = try c.decodeIfPresent(Int.self, forKey: .cliGraceSeconds) ?? 180
         defaultDrivePath = try c.decodeIfPresent(String.self, forKey: .defaultDrivePath)
         placementPolicy = try c.decodeIfPresent(DrivePlacementPolicy.self, forKey: .placementPolicy) ?? .defaultDrive
         disabledDrivePaths = try c.decodeIfPresent([String].self, forKey: .disabledDrivePaths) ?? []
@@ -521,6 +525,7 @@ struct AppStageConfig: Codable {
         excludeDisposableCaches = try c.decodeIfPresent(Bool.self, forKey: .excludeDisposableCaches) ?? true
         autoOffloadNewApps = try c.decodeIfPresent(Bool.self, forKey: .autoOffloadNewApps) ?? false
         autoStageCLITools = try c.decodeIfPresent(Bool.self, forKey: .autoStageCLITools) ?? true
+        keepToolsOnSSDWhileT3CodeOpen = try c.decodeIfPresent(Bool.self, forKey: .keepToolsOnSSDWhileT3CodeOpen) ?? true
         ignoredAutoOffloadApps = try c.decodeIfPresent([String].self, forKey: .ignoredAutoOffloadApps) ?? []
         apps = try c.decodeIfPresent([ManagedApp].self, forKey: .apps) ?? []
         cliApps = try c.decodeIfPresent([ManagedCLIApp].self, forKey: .cliApps) ?? []
@@ -592,6 +597,7 @@ enum AppLiveStatus: Equatable {
     case offloaded
     case staging(detail: String)
     case activeOnNVMe
+    case heldByHost(hostName: String)
     case waitingGrace(secondsLeft: Int)
     case offloading(detail: String)
     case pinnedOnNVMe
@@ -602,6 +608,7 @@ enum AppLiveStatus: Equatable {
         case .offloaded: return "On Drive"
         case .staging(let d): return d.isEmpty ? "Loading…" : d
         case .activeOnNVMe: return "Running on Mac"
+        case .heldByHost(let host): return "Held for \(host)"
         case .waitingGrace(let s): return "Freeing space in \(s)s"
         case .offloading(let d): return d.isEmpty ? "Saving…" : d
         case .pinnedOnNVMe: return "Kept on Mac"

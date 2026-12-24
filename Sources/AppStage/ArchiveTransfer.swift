@@ -974,6 +974,8 @@ enum ArchiveTransfer {
             let knownBundleCLIs: [String: [String]] = [
                 "Cursor.app": ["Contents/Resources/app/bin/cursor", "Contents/Resources/app/bin/code"],
                 "Visual Studio Code.app": ["Contents/Resources/app/bin/code"],
+                "T3 Code (Beta).app": ["Contents/MacOS/T3 Code (Beta)"],
+                "T3 Code.app": ["Contents/MacOS/T3 Code"],
                 "Zed.app": ["Contents/MacOS/cli"],
                 "ZCode.app": ["Contents/Resources/app/bin/zcode"],
                 "Atomic Chat.app": ["Contents/MacOS/bun", "Contents/MacOS/uv", "Contents/MacOS/cloudflared"]
