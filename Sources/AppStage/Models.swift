@@ -442,7 +442,7 @@ struct PersistedCLIState: Codable {
 struct AppStageConfig: Codable {
     var version: Int = 4
     var defaultGraceSeconds: Int = 5
-    var cliGraceSeconds: Int = 60
+    var cliGraceSeconds: Int = 180
     var defaultDrivePath: String? = nil
     var placementPolicy: DrivePlacementPolicy = .defaultDrive
     var disabledDrivePaths: [String] = []

@@ -643,7 +643,7 @@ enum ArchiveTransfer {
 
     // MARK: - Native Swift Stub Bundle Generator (Zero Python Dependency)
 
-    static let currentStubVersion = 2
+    static let currentStubVersion = 3
 
     private static func appStageExecBinaryPath() -> String? {
         let fm = FileManager.default
@@ -919,7 +919,22 @@ enum ArchiveTransfer {
         var realInfo: [String: Any]? = nil
         var mirrorPaths = Set<String>()
 
-        if fm.fileExists(atPath: "\(activeAppPath)/Contents/Info.plist"),
+        let stubPlistPath = "\(masterStubPath)/Contents/Info.plist"
+        guard fm.fileExists(atPath: stubPlistPath),
+              var stubPlist = NSDictionary(contentsOfFile: stubPlistPath) as? [String: Any] else {
+            return false
+        }
+
+        // Fast NVMe-only binary refresh when v2+ metadata & mirror list are already recorded (zero HDD reads!)
+        let existingVer = (stubPlist["AppStageStubVersion"] as? Int) ?? 1
+        let existingMirrors = (stubPlist["AppStageMirroredBinaries"] as? [String]) ?? []
+        if existingVer >= 2, !existingMirrors.isEmpty,
+           (stubPlist["CFBundleIdentifier"] as? String) == bundleIdentifier {
+            for rel in existingMirrors { mirrorPaths.insert(rel) }
+            for extRel in externalSymlinkRelativePaths(forAppFileName: appFileName) {
+                mirrorPaths.insert(extRel)
+            }
+        } else if fm.fileExists(atPath: "\(activeAppPath)/Contents/Info.plist"),
            let activeInfo = NSDictionary(contentsOfFile: "\(activeAppPath)/Contents/Info.plist") as? [String: Any],
            (activeInfo["AppStageStub"] as? Bool) != true {
             realInfo = activeInfo
@@ -980,11 +995,6 @@ enum ArchiveTransfer {
 
         // Update binary + Info.plist + mirrored CLI exec shims inside masterStubPath (preserving existing copied icons!)
         let stubBinDst = "\(masterStubPath)/Contents/MacOS/AppStageStub"
-        let stubPlistPath = "\(masterStubPath)/Contents/Info.plist"
-        guard fm.fileExists(atPath: stubPlistPath),
-              var stubPlist = NSDictionary(contentsOfFile: stubPlistPath) as? [String: Any] else {
-            return false
-        }
 
         try? fm.removeItem(atPath: stubBinDst)
         try? fm.copyItem(atPath: stubBinarySrc, toPath: stubBinDst)

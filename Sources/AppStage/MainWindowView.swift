@@ -2370,6 +2370,7 @@ private struct DrivesSettingsView: View {
                             )) {
                                 Text("15 seconds").tag(15)
                                 Text("1 minute").tag(60)
+                                Text("3 minutes").tag(180)
                                 Text("5 minutes").tag(300)
                                 Text("15 minutes").tag(900)
                             }

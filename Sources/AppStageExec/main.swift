@@ -214,7 +214,31 @@ private func findEnclosingStubApp(for execPath: String) -> (appDir: String, appF
     return nil
 }
 
-private func runStubBundleBinary(appFileName: String, relativeExec: String, invokedAs: String, passArgs: [String]) -> Never {
+private func isHeadlessVersionOnlyProbe(_ passArgs: [String]) -> Bool {
+    guard isatty(STDIN_FILENO) == 0 && isatty(STDOUT_FILENO) == 0 && isatty(STDERR_FILENO) == 0 else {
+        return false
+    }
+    guard passArgs.count == 1 else { return false }
+    switch passArgs[0] {
+    case "--version", "-V", "-v":
+        return true
+    default:
+        return false
+    }
+}
+
+private func runStubBundleBinary(appDir: String, appFileName: String, relativeExec: String, invokedAs: String, passArgs: [String]) -> Never {
+    // Fast-path headless non-TTY version probes (e.g. IDE/editor discovery polling `cursor --version` every few minutes):
+    // answer directly from the stub's preserved CFBundleShortVersionString without pulling gigabytes off external HDD!
+    if isHeadlessVersionOnlyProbe(passArgs),
+       let info = NSDictionary(contentsOfFile: "\(appDir)/Contents/Info.plist"),
+       let ver = info["CFBundleShortVersionString"] as? String,
+       !ver.isEmpty {
+        let out = "\(ver)\n"
+        out.withCString { _ = Darwin.write(STDOUT_FILENO, $0, strlen($0)) }
+        exit(0)
+    }
+
     let req: [String: Any] = [
         "action": "stage-app-sync",
         "app": appFileName,
@@ -250,18 +274,30 @@ private func runStubBundleBinary(appFileName: String, relativeExec: String, invo
 }
 
 private func isHeadlessMetadataProbe(_ passArgs: [String]) -> Bool {
-    // Only skip cold staging for non-interactive headless health probes (e.g. T3 Code polling `codex --version` every 90s).
-    // Interactive terminal runs (TTY) and any real work arguments ALWAYS stage to Mac SSD!
+    // Only skip cold staging for non-interactive headless health/discovery probes (e.g. T3 Code polling
+    // `claude --version`, `codex --version`, `grok models`, `auth status` every few minutes).
+    // Interactive terminal runs (TTY) and any real work invocations ALWAYS stage to Mac SSD!
     guard isatty(STDIN_FILENO) == 0 && isatty(STDOUT_FILENO) == 0 && isatty(STDERR_FILENO) == 0 else {
         return false
     }
-    guard passArgs.count == 1 else { return false }
-    switch passArgs[0] {
-    case "--version", "-V", "-v", "--help", "-h", "version":
-        return true
-    default:
-        return false
+    if passArgs.count == 1 {
+        switch passArgs[0] {
+        case "--version", "-V", "-v", "--help", "-h", "version", "models", "list-models":
+            return true
+        default:
+            return false
+        }
     }
+    if passArgs.count == 2 {
+        let joined = "\(passArgs[0]) \(passArgs[1])"
+        switch joined {
+        case "auth status", "login status", "models list":
+            return true
+        default:
+            return false
+        }
+    }
+    return false
 }
 
 private func runManagedCLI(cliId: String, fallbackTarget: String?, invokedAs: String, passArgs: [String]) -> Never {
@@ -370,6 +406,7 @@ let argv0 = rawArgs.first ?? selfPath
 // 1. Auto-detect execution from inside a stubbed .app bundle (/Applications/<App>.app/Contents/...)
 if let stubInfo = findEnclosingStubApp(for: selfPath) {
     runStubBundleBinary(
+        appDir: stubInfo.appDir,
         appFileName: stubInfo.appFileName,
         relativeExec: stubInfo.relativeExec,
         invokedAs: argv0,
@@ -461,7 +498,7 @@ case "--app":
         }
         exit(0)
     }
-    runStubBundleBinary(appFileName: appName, relativeExec: relPath, invokedAs: invokedAs, passArgs: passArgs)
+    runStubBundleBinary(appDir: "/Applications/\(appName)", appFileName: appName, relativeExec: relPath, invokedAs: invokedAs, passArgs: passArgs)
 
 case "--run":
     guard args.count >= 2 else {

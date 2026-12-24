@@ -26,7 +26,7 @@ final class StageEngine: ObservableObject {
 
     // Settings
     @Published var defaultGraceSeconds: Int = 5
-    @Published var cliGraceSeconds: Int = 60
+    @Published var cliGraceSeconds: Int = 180
     @Published var placementPolicy: DrivePlacementPolicy = .defaultDrive
     @Published var disabledDrivePaths: Set<String> = []
     @Published var knownDrives: [SavedDriveRecord] = []
@@ -64,6 +64,22 @@ final class StageEngine: ObservableObject {
         var entryCount: Int
         var childMTimes: [String: TimeInterval]
     }
+
+    private enum DriveIOPriority {
+        case high
+        case low
+    }
+
+    private final class DriveIOSlot {
+        var activeHighKey: String? = nil
+        var activeLowKey: String? = nil
+        var lowPausedByHigh: Bool = false
+        var highWaiters: [(key: String, sem: DispatchSemaphore)] = []
+        var lowWaiters: [(key: String, sem: DispatchSemaphore)] = []
+    }
+
+    private var driveIOSlots: [String: DriveIOSlot] = [:]
+    private let driveIOLock = NSLock()
 
     private var persistedState = AppStagePersistedState()
     private var configuredFolders: [ManagedFolder] = []
@@ -263,7 +279,7 @@ final class StageEngine: ObservableObject {
     // MARK: - Lifecycle
 
     func start() {
-        log("AppStage 2.1.0 starting...")
+        log("AppStage 2.1.1 starting...")
         loadConfig()
         loadState()
         launchAtLogin = FileManager.default.fileExists(atPath: launchAgentPath)
@@ -1057,9 +1073,160 @@ final class StageEngine: ObservableObject {
         let proc = activeProcesses[key]
         stateLock.unlock()
         if let proc, proc.isRunning {
+            // Ensure a SIGSTOP'd background transfer is resumed before SIGTERM so it terminates immediately
+            resumeProcessTree(pid: proc.processIdentifier)
             proc.terminate()
             log("Cancelled transfer for \(key)")
         }
+    }
+
+    // MARK: - Per-Drive Priority I/O Scheduler (Prevents Concurrent HDD Thrashing)
+
+    private func childPIDs(of parentPid: Int32) -> [Int32] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        proc.arguments = ["-P", "\(parentPid)"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return out.split(whereSeparator: { $0.isNewline || $0.isWhitespace }).compactMap { Int32($0) }
+        } catch {
+            return []
+        }
+    }
+
+    private func pauseProcessTree(pid: Int32) {
+        guard pid > 1 else { return }
+        for child in childPIDs(of: pid) {
+            _ = kill(child, SIGSTOP)
+        }
+        _ = kill(pid, SIGSTOP)
+    }
+
+    private func resumeProcessTree(pid: Int32) {
+        guard pid > 1 else { return }
+        _ = kill(pid, SIGCONT)
+        for child in childPIDs(of: pid) {
+            _ = kill(child, SIGCONT)
+        }
+    }
+
+    private func pauseActiveProcess(forKey key: String) {
+        stateLock.lock()
+        let proc = activeProcesses[key]
+        stateLock.unlock()
+        if let proc, proc.isRunning {
+            pauseProcessTree(pid: proc.processIdentifier)
+        }
+    }
+
+    private func resumeActiveProcess(forKey key: String) {
+        stateLock.lock()
+        let proc = activeProcesses[key]
+        stateLock.unlock()
+        if let proc, proc.isRunning {
+            resumeProcessTree(pid: proc.processIdentifier)
+        }
+    }
+
+    /// Serializes heavy disk I/O per physical external volume so spinning USB HDDs always stream sequentially at full speed.
+    /// Foreground launches (`.high`) immediately pause (SIGSTOP) any active background offload (`.low`) on the same drive
+    /// and resume (SIGCONT) it seamlessly once the foreground launch finishes.
+    private func withDriveIO<T>(path: String, priority: DriveIOPriority, key: String, _ body: () -> T) -> T {
+        let root = DriveManager.volumeRoot(for: path)
+        guard root != "/" else { return body() }
+
+        var waitSem: DispatchSemaphore? = nil
+        var lowToPause: String? = nil
+
+        driveIOLock.lock()
+        let slot = driveIOSlots[root] ?? {
+            let s = DriveIOSlot()
+            driveIOSlots[root] = s
+            return s
+        }()
+
+        switch priority {
+        case .high:
+            if slot.activeHighKey == nil {
+                slot.activeHighKey = key
+                if let lowKey = slot.activeLowKey, !slot.lowPausedByHigh {
+                    slot.lowPausedByHigh = true
+                    lowToPause = lowKey
+                }
+            } else {
+                let sem = DispatchSemaphore(value: 0)
+                slot.highWaiters.append((key, sem))
+                waitSem = sem
+            }
+
+        case .low:
+            if slot.activeLowKey == nil && slot.activeHighKey == nil && slot.highWaiters.isEmpty {
+                slot.activeLowKey = key
+            } else {
+                let sem = DispatchSemaphore(value: 0)
+                slot.lowWaiters.append((key, sem))
+                waitSem = sem
+            }
+        }
+        driveIOLock.unlock()
+
+        if let lowKey = lowToPause {
+            pauseActiveProcess(forKey: lowKey)
+            usleep(25_000) // 25ms for kernel disk queue to drain before foreground sequential read starts
+        }
+        if let sem = waitSem {
+            sem.wait()
+        }
+
+        defer {
+            var lowToResume: String? = nil
+            var nextHighSem: DispatchSemaphore? = nil
+            var nextLowSem: DispatchSemaphore? = nil
+
+            driveIOLock.lock()
+            if let slot = driveIOSlots[root] {
+                switch priority {
+                case .high:
+                    if !slot.highWaiters.isEmpty {
+                        let next = slot.highWaiters.removeFirst()
+                        slot.activeHighKey = next.key
+                        nextHighSem = next.sem
+                    } else {
+                        slot.activeHighKey = nil
+                        if slot.lowPausedByHigh, let lowKey = slot.activeLowKey {
+                            slot.lowPausedByHigh = false
+                            lowToResume = lowKey
+                        } else if slot.activeLowKey == nil && !slot.lowWaiters.isEmpty {
+                            let next = slot.lowWaiters.removeFirst()
+                            slot.activeLowKey = next.key
+                            nextLowSem = next.sem
+                        }
+                    }
+                case .low:
+                    slot.activeLowKey = nil
+                    slot.lowPausedByHigh = false
+                    if slot.activeHighKey == nil && slot.highWaiters.isEmpty && !slot.lowWaiters.isEmpty {
+                        let next = slot.lowWaiters.removeFirst()
+                        slot.activeLowKey = next.key
+                        nextLowSem = next.sem
+                    }
+                }
+            }
+            driveIOLock.unlock()
+
+            if let lowKey = lowToResume {
+                resumeActiveProcess(forKey: lowKey)
+            }
+            nextHighSem?.signal()
+            nextLowSem?.signal()
+        }
+
+        return body()
     }
 
     private func isCancelled(_ key: String) -> Bool {
@@ -1078,6 +1245,20 @@ final class StageEngine: ObservableObject {
         stateLock.lock()
         activeProcesses[key] = proc
         stateLock.unlock()
+
+        // If this low-priority key is currently preempted by a foreground launch on its drive, pause immediately
+        var shouldPause = false
+        driveIOLock.lock()
+        for slot in driveIOSlots.values {
+            if slot.activeLowKey == key && slot.lowPausedByHigh {
+                shouldPause = true
+                break
+            }
+        }
+        driveIOLock.unlock()
+        if shouldPause && proc.isRunning {
+            pauseProcessTree(pid: proc.processIdentifier)
+        }
     }
 
     private func unregisterProcess(forKey key: String) {
@@ -1481,34 +1662,35 @@ final class StageEngine: ObservableObject {
                 }
             }
 
-            // 1. Stage .app bundle (streaming .aar preferred!)
+            // 1. Stage .app bundle (streaming .aar preferred; exclusive .high drive I/O!)
             let stagingAppPath = "/Applications/.\(app.appFileName).appstage_tmp"
             ArchiveTransfer.forceRemove(stagingAppPath)
             let appAAR = self.archivePath(for: app.coldAppPath)
-            let appOK: Bool
-            if FileManager.default.fileExists(atPath: appAAR) {
-                appOK = ArchiveTransfer.extractArchiveStreaming(
-                    aarPath: appAAR,
-                    to: stagingAppPath,
-                    registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
-                    unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
-                    isCancelled: { self.isCancelled(app.appFileName) },
-                    onProgress: makeProgressHandler("Loading \(app.name)…"),
-                    log: { self.log($0) }
-                )
-            } else {
-                appOK = ArchiveTransfer.copyDirectory(
-                    from: app.coldAppPath,
-                    to: stagingAppPath,
-                    deleteExtra: false,
-                    excludeCaches: false,
-                    expectedTotalBytes: app.dataDirs.isEmpty ? app.estimatedBytes : 0,
-                    registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
-                    unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
-                    isCancelled: { self.isCancelled(app.appFileName) },
-                    onProgress: makeProgressHandler("Loading \(app.name)…"),
-                    log: { self.log($0) }
-                )
+            let appOK: Bool = self.withDriveIO(path: app.coldAppPath, priority: .high, key: app.appFileName) {
+                if FileManager.default.fileExists(atPath: appAAR) {
+                    return ArchiveTransfer.extractArchiveStreaming(
+                        aarPath: appAAR,
+                        to: stagingAppPath,
+                        registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
+                        unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
+                        isCancelled: { self.isCancelled(app.appFileName) },
+                        onProgress: makeProgressHandler("Loading \(app.name)…"),
+                        log: { self.log($0) }
+                    )
+                } else {
+                    return ArchiveTransfer.copyDirectory(
+                        from: app.coldAppPath,
+                        to: stagingAppPath,
+                        deleteExtra: false,
+                        excludeCaches: false,
+                        expectedTotalBytes: app.dataDirs.isEmpty ? app.estimatedBytes : 0,
+                        registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
+                        unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
+                        isCancelled: { self.isCancelled(app.appFileName) },
+                        onProgress: makeProgressHandler("Loading \(app.name)…"),
+                        log: { self.log($0) }
+                    )
+                }
             }
 
             if !appOK {
@@ -1548,30 +1730,31 @@ final class StageEngine: ObservableObject {
                         let tmpInPlace = "\(dd.symlinkPath).appstage_stage_\(UUID().uuidString.prefix(6))"
                         ArchiveTransfer.forceRemove(tmpInPlace)
                         let sub = "Loading \(dd.label)…"
-                        let ok: Bool
-                        if hasAAR {
-                            ok = ArchiveTransfer.extractArchiveStreaming(
-                                aarPath: dataAAR,
-                                to: tmpInPlace,
-                                registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
-                                unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
-                                isCancelled: { self.isCancelled(app.appFileName) },
-                                onProgress: makeProgressHandler(sub),
-                                log: { self.log($0) }
-                            )
-                        } else {
-                            ok = ArchiveTransfer.copyDirectory(
-                                from: dd.coldPath,
-                                to: tmpInPlace,
-                                deleteExtra: true,
-                                excludeCaches: self.excludeDisposableCaches,
-                                expectedTotalBytes: 0,
-                                registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
-                                unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
-                                isCancelled: { self.isCancelled(app.appFileName) },
-                                onProgress: makeProgressHandler(sub),
-                                log: { self.log($0) }
-                            )
+                        let ok: Bool = self.withDriveIO(path: dd.coldPath, priority: .high, key: app.appFileName) {
+                            if hasAAR {
+                                return ArchiveTransfer.extractArchiveStreaming(
+                                    aarPath: dataAAR,
+                                    to: tmpInPlace,
+                                    registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
+                                    unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
+                                    isCancelled: { self.isCancelled(app.appFileName) },
+                                    onProgress: makeProgressHandler(sub),
+                                    log: { self.log($0) }
+                                )
+                            } else {
+                                return ArchiveTransfer.copyDirectory(
+                                    from: dd.coldPath,
+                                    to: tmpInPlace,
+                                    deleteExtra: true,
+                                    excludeCaches: self.excludeDisposableCaches,
+                                    expectedTotalBytes: 0,
+                                    registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
+                                    unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
+                                    isCancelled: { self.isCancelled(app.appFileName) },
+                                    onProgress: makeProgressHandler(sub),
+                                    log: { self.log($0) }
+                                )
+                            }
                         }
 
                         if !ok {
@@ -1597,30 +1780,31 @@ final class StageEngine: ObservableObject {
                         }
                         if currentDest != localDataPath {
                             let sub = "Loading \(dd.label)…"
-                            let ok: Bool
-                            if hasAAR {
-                                ok = ArchiveTransfer.extractArchiveStreaming(
-                                    aarPath: dataAAR,
-                                    to: localDataPath,
-                                    registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
-                                    unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
-                                    isCancelled: { self.isCancelled(app.appFileName) },
-                                    onProgress: makeProgressHandler(sub),
-                                    log: { self.log($0) }
-                                )
-                            } else {
-                                ok = ArchiveTransfer.copyDirectory(
-                                    from: dd.coldPath,
-                                    to: localDataPath,
-                                    deleteExtra: true,
-                                    excludeCaches: self.excludeDisposableCaches,
-                                    expectedTotalBytes: app.estimatedBytes,
-                                    registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
-                                    unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
-                                    isCancelled: { self.isCancelled(app.appFileName) },
-                                    onProgress: makeProgressHandler(sub),
-                                    log: { self.log($0) }
-                                )
+                            let ok: Bool = self.withDriveIO(path: dd.coldPath, priority: .high, key: app.appFileName) {
+                                if hasAAR {
+                                    return ArchiveTransfer.extractArchiveStreaming(
+                                        aarPath: dataAAR,
+                                        to: localDataPath,
+                                        registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
+                                        unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
+                                        isCancelled: { self.isCancelled(app.appFileName) },
+                                        onProgress: makeProgressHandler(sub),
+                                        log: { self.log($0) }
+                                    )
+                                } else {
+                                    return ArchiveTransfer.copyDirectory(
+                                        from: dd.coldPath,
+                                        to: localDataPath,
+                                        deleteExtra: true,
+                                        excludeCaches: self.excludeDisposableCaches,
+                                        expectedTotalBytes: app.estimatedBytes,
+                                        registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
+                                        unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
+                                        isCancelled: { self.isCancelled(app.appFileName) },
+                                        onProgress: makeProgressHandler(sub),
+                                        log: { self.log($0) }
+                                    )
+                                }
                             }
 
                             if !ok {
@@ -1813,28 +1997,30 @@ final class StageEngine: ObservableObject {
 
                 if needPack {
                     self.setStatus(app.appFileName, .offloading(detail: "Packing app…"))
-                    let ok = ArchiveTransfer.packArchive(
-                        srcDir: app.activeAppPath,
-                        to: appAAR,
-                        compression: self.compressionMode,
-                        excludeCaches: false,
-                        registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
-                        unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
-                        isCancelled: { self.isCancelled(app.appFileName) },
-                        onProgress: { upd in
-                            self.upsertTransfer(ActiveTransfer(
-                                id: app.appFileName,
-                                title: "Freeing Space: \(app.name)",
-                                subtitle: "Packing app archive…",
-                                detail: upd.detailText,
-                                progress: upd.fraction,
-                                speedBytesPerSec: upd.speedBytesPerSec,
-                                iconPath: iconPath,
-                                isCancellable: false
-                            ))
-                        },
-                        log: { self.log($0) }
-                    )
+                    let ok = self.withDriveIO(path: app.coldAppPath, priority: .low, key: app.appFileName) {
+                        ArchiveTransfer.packArchive(
+                            srcDir: app.activeAppPath,
+                            to: appAAR,
+                            compression: self.compressionMode,
+                            excludeCaches: false,
+                            registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
+                            unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
+                            isCancelled: { self.isCancelled(app.appFileName) },
+                            onProgress: { upd in
+                                self.upsertTransfer(ActiveTransfer(
+                                    id: app.appFileName,
+                                    title: "Freeing Space: \(app.name)",
+                                    subtitle: "Packing app archive…",
+                                    detail: upd.detailText,
+                                    progress: upd.fraction,
+                                    speedBytesPerSec: upd.speedBytesPerSec,
+                                    iconPath: iconPath,
+                                    isCancellable: false
+                                ))
+                            },
+                            log: { self.log($0) }
+                        )
+                    }
                     if ok {
                         if fm.fileExists(atPath: app.coldAppPath) {
                             ArchiveTransfer.forceRemove(app.coldAppPath)
@@ -1892,28 +2078,30 @@ final class StageEngine: ObservableObject {
                     if self.isRealNonEmptyDirectory(dd.symlinkPath) || persistedSlugs.contains(dd.slug) {
                         self.setStatus(app.appFileName, .offloading(detail: "Saving \(dd.label)…"))
                         if self.isRealDirectory(dd.symlinkPath) {
-                            let ok = ArchiveTransfer.packArchive(
-                                srcDir: dd.symlinkPath,
-                                to: dataAAR,
-                                compression: self.compressionMode,
-                                excludeCaches: self.excludeDisposableCaches,
-                                registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
-                                unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
-                                isCancelled: { self.isCancelled(app.appFileName) },
-                                onProgress: { upd in
-                                    self.upsertTransfer(ActiveTransfer(
-                                        id: app.appFileName,
-                                        title: "Freeing Space: \(app.name)",
-                                        subtitle: "Saving \(dd.label)…",
-                                        detail: upd.detailText,
-                                        progress: upd.fraction,
-                                        speedBytesPerSec: upd.speedBytesPerSec,
-                                        iconPath: iconPath,
-                                        isCancellable: false
-                                    ))
-                                },
-                                log: { self.log($0) }
-                            )
+                            let ok = self.withDriveIO(path: dd.coldPath, priority: .low, key: app.appFileName) {
+                                ArchiveTransfer.packArchive(
+                                    srcDir: dd.symlinkPath,
+                                    to: dataAAR,
+                                    compression: self.compressionMode,
+                                    excludeCaches: self.excludeDisposableCaches,
+                                    registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
+                                    unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
+                                    isCancelled: { self.isCancelled(app.appFileName) },
+                                    onProgress: { upd in
+                                        self.upsertTransfer(ActiveTransfer(
+                                            id: app.appFileName,
+                                            title: "Freeing Space: \(app.name)",
+                                            subtitle: "Saving \(dd.label)…",
+                                            detail: upd.detailText,
+                                            progress: upd.fraction,
+                                            speedBytesPerSec: upd.speedBytesPerSec,
+                                            iconPath: iconPath,
+                                            isCancellable: false
+                                        ))
+                                    },
+                                    log: { self.log($0) }
+                                )
+                            }
                             guard ok else {
                                 self.log("ERROR: Failed packing \(dd.label) — keeping Mac SSD copy safe")
                                 self.setStatus(app.appFileName, .error(message: "Data save failed"))
@@ -1943,28 +2131,30 @@ final class StageEngine: ObservableObject {
                         : (fm.fileExists(atPath: localDataPath) ? localDataPath : nil)
 
                     if let srcDir = sourceToPack {
-                        let ok = ArchiveTransfer.packArchive(
-                            srcDir: srcDir,
-                            to: dataAAR,
-                            compression: self.compressionMode,
-                            excludeCaches: self.excludeDisposableCaches,
-                            registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
-                            unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
-                            isCancelled: { self.isCancelled(app.appFileName) },
-                            onProgress: { upd in
-                                self.upsertTransfer(ActiveTransfer(
-                                    id: app.appFileName,
-                                    title: "Freeing Space: \(app.name)",
-                                    subtitle: "Saving \(dd.label)…",
-                                    detail: upd.detailText,
-                                    progress: upd.fraction,
-                                    speedBytesPerSec: upd.speedBytesPerSec,
-                                    iconPath: iconPath,
-                                    isCancellable: false
-                                ))
-                            },
-                            log: { self.log($0) }
-                        )
+                        let ok = self.withDriveIO(path: dd.coldPath, priority: .low, key: app.appFileName) {
+                            ArchiveTransfer.packArchive(
+                                srcDir: srcDir,
+                                to: dataAAR,
+                                compression: self.compressionMode,
+                                excludeCaches: self.excludeDisposableCaches,
+                                registerProcess: { self.registerProcess($0, forKey: app.appFileName) },
+                                unregisterProcess: { self.unregisterProcess(forKey: app.appFileName) },
+                                isCancelled: { self.isCancelled(app.appFileName) },
+                                onProgress: { upd in
+                                    self.upsertTransfer(ActiveTransfer(
+                                        id: app.appFileName,
+                                        title: "Freeing Space: \(app.name)",
+                                        subtitle: "Saving \(dd.label)…",
+                                        detail: upd.detailText,
+                                        progress: upd.fraction,
+                                        speedBytesPerSec: upd.speedBytesPerSec,
+                                        iconPath: iconPath,
+                                        isCancellable: false
+                                    ))
+                                },
+                                log: { self.log($0) }
+                            )
+                        }
                         guard ok else {
                             self.log("ERROR: Failed packing \(dd.label) — keeping Mac SSD copy safe")
                             self.setStatus(app.appFileName, .error(message: "Data save failed"))
@@ -4182,7 +4372,15 @@ final class StageEngine: ObservableObject {
               let current = directoryFingerprint(at: coldDir) else {
             return false
         }
-        return saved == current
+        guard abs(saved.rootMTime - current.rootMTime) < 0.001,
+              saved.entryCount == current.entryCount,
+              saved.childMTimes.count == current.childMTimes.count else {
+            return false
+        }
+        for (k, v) in current.childMTimes {
+            guard let sv = saved.childMTimes[k], abs(sv - v) < 0.001 else { return false }
+        }
+        return true
     }
 
     private func saveFastSidecarMeta(for coldDir: String) {
@@ -4191,6 +4389,126 @@ final class StageEngine: ObservableObject {
         if let data = try? JSONEncoder().encode(fp) {
             try? data.write(to: URL(fileURLWithPath: sidecar.meta), options: .atomic)
         }
+    }
+
+    /// Streams a cold directory to NVMe using its sequential `.appstage_fast_*.aar` sidecar whenever available.
+    /// If a small number of top-level entries changed while offloaded (e.g. `backups/` or `sessions/` written by a probe),
+    /// extracts the full sequential `.aar` at 50+ MB/s and overlays ONLY the changed entries instead of falling back to a slow full-tree HDD `rsync`!
+    private func stageDirectoryFromCold(
+        coldDir: String,
+        to dstDir: String,
+        expectedBytes: Int64,
+        key: String,
+        onProgress: @escaping (ArchiveTransfer.ProgressUpdate) -> Void
+    ) -> (ok: Bool, needsSidecarWarm: Bool) {
+        let fm = FileManager.default
+        let sidecar = fastSidecarPaths(for: coldDir)
+
+        if fm.fileExists(atPath: sidecar.aar),
+           fm.fileExists(atPath: sidecar.meta),
+           let data = try? Data(contentsOf: URL(fileURLWithPath: sidecar.meta)),
+           let saved = try? JSONDecoder().decode(DirectoryFingerprint.self, from: data),
+           let current = directoryFingerprint(at: coldDir) {
+
+            var changedOrAdded: [String] = []
+            for (name, curM) in current.childMTimes {
+                if let savedM = saved.childMTimes[name] {
+                    if abs(savedM - curM) >= 0.001 {
+                        changedOrAdded.append(name)
+                    }
+                } else {
+                    changedOrAdded.append(name)
+                }
+            }
+            let removed = saved.childMTimes.keys.filter { current.childMTimes[$0] == nil }
+
+            // Exact match -> pure sequential .aar extract!
+            if changedOrAdded.isEmpty && removed.isEmpty && abs(saved.rootMTime - current.rootMTime) < 0.001 {
+                let ok = ArchiveTransfer.extractArchiveStreaming(
+                    aarPath: sidecar.aar,
+                    to: dstDir,
+                    registerProcess: { self.registerProcess($0, forKey: key) },
+                    unregisterProcess: { self.unregisterProcess(forKey: key) },
+                    isCancelled: { self.isCancelled(key) },
+                    onProgress: onProgress,
+                    log: { self.log($0) }
+                )
+                return (ok, false)
+            }
+
+            // Incremental delta overlay (up to 25 top-level entries modified while offloaded -> 50× faster than full HDD rsync!)
+            if current.entryCount <= 250 && changedOrAdded.count <= 25 {
+                let extracted = ArchiveTransfer.extractArchiveStreaming(
+                    aarPath: sidecar.aar,
+                    to: dstDir,
+                    registerProcess: { self.registerProcess($0, forKey: key) },
+                    unregisterProcess: { self.unregisterProcess(forKey: key) },
+                    isCancelled: { self.isCancelled(key) },
+                    onProgress: onProgress,
+                    log: { self.log($0) }
+                )
+                guard extracted else { return (false, false) }
+
+                for name in removed {
+                    ArchiveTransfer.forceRemove("\(dstDir)/\(name)")
+                }
+                for name in changedOrAdded.sorted() {
+                    if self.isCancelled(key) { return (false, false) }
+                    let srcItem = "\(coldDir)/\(name)"
+                    let dstItem = "\(dstDir)/\(name)"
+                    var st = stat()
+                    guard lstat(srcItem, &st) == 0 else { continue }
+                    let kind = st.st_mode & S_IFMT
+                    if kind == S_IFLNK {
+                        if let linkDest = try? fm.destinationOfSymbolicLink(atPath: srcItem) {
+                            ArchiveTransfer.forceRemove(dstItem)
+                            _ = ArchiveTransfer.atomicSymlink(target: linkDest, at: dstItem)
+                        }
+                    } else if kind == S_IFDIR {
+                        _ = ArchiveTransfer.copyDirectory(
+                            from: srcItem,
+                            to: dstItem,
+                            deleteExtra: true,
+                            excludeCaches: false,
+                            expectedTotalBytes: 0,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: nil,
+                            log: { self.log($0) }
+                        )
+                    } else if kind == S_IFREG {
+                        ArchiveTransfer.forceRemove(dstItem)
+                        _ = ArchiveTransfer.copySingleFile(
+                            from: srcItem,
+                            to: dstItem,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: nil,
+                            log: { self.log($0) }
+                        )
+                    }
+                }
+                self.log("Fast sidecar extract + delta overlay (\(changedOrAdded.count) updated, \(removed.count) removed) for \((coldDir as NSString).lastPathComponent)")
+                return (true, true)
+            }
+        }
+
+        // Cold fallback when no sidecar archive exists yet
+        let ok = ArchiveTransfer.copyDirectory(
+            from: coldDir,
+            to: dstDir,
+            deleteExtra: true,
+            excludeCaches: false,
+            expectedTotalBytes: expectedBytes,
+            registerProcess: { self.registerProcess($0, forKey: key) },
+            unregisterProcess: { self.unregisterProcess(forKey: key) },
+            isCancelled: { self.isCancelled(key) },
+            onProgress: onProgress,
+            log: { self.log($0) }
+        )
+        return (ok, ok)
     }
 
     private func writeCLIShim(at shimPath: String, cliId: String, targetPath: String) -> Bool {
@@ -4705,29 +5023,31 @@ final class StageEngine: ObservableObject {
                 }
                 if needCopy {
                     try? fm.createDirectory(atPath: nvmeRuntimeRoot, withIntermediateDirectories: true)
-                    let ok: Bool
-                    if srcSize >= 32 * 1024 * 1024 && self.isFastFileSidecarFresh(for: realSrc, size: srcSize, mtime: srcMTime) {
-                        ok = ArchiveTransfer.extractArchiveStreaming(
-                            aarPath: self.fastSidecarPaths(for: realSrc).aar,
-                            to: nvmeRuntimeRoot,
-                            registerProcess: { self.registerProcess($0, forKey: key) },
-                            unregisterProcess: { self.unregisterProcess(forKey: key) },
-                            isCancelled: { self.isCancelled(key) },
-                            onProgress: makeProgress("Loading \(cli.name) binary…"),
-                            log: { self.log($0) }
-                        )
-                    } else {
-                        ok = ArchiveTransfer.copySingleFile(
-                            from: realSrc,
-                            to: dstBin,
-                            registerProcess: { self.registerProcess($0, forKey: key) },
-                            unregisterProcess: { self.unregisterProcess(forKey: key) },
-                            isCancelled: { self.isCancelled(key) },
-                            onProgress: makeProgress("Loading \(cli.name) binary…"),
-                            log: { self.log($0) }
-                        )
-                        if ok && srcSize >= 32 * 1024 * 1024 {
-                            shouldWarmFileSidecar = (realSrc, srcSize, srcMTime)
+                    let ok: Bool = self.withDriveIO(path: realSrc, priority: .high, key: key) {
+                        if srcSize >= 32 * 1024 * 1024 && self.isFastFileSidecarFresh(for: realSrc, size: srcSize, mtime: srcMTime) {
+                            return ArchiveTransfer.extractArchiveStreaming(
+                                aarPath: self.fastSidecarPaths(for: realSrc).aar,
+                                to: nvmeRuntimeRoot,
+                                registerProcess: { self.registerProcess($0, forKey: key) },
+                                unregisterProcess: { self.unregisterProcess(forKey: key) },
+                                isCancelled: { self.isCancelled(key) },
+                                onProgress: makeProgress("Loading \(cli.name) binary…"),
+                                log: { self.log($0) }
+                            )
+                        } else {
+                            let copied = ArchiveTransfer.copySingleFile(
+                                from: realSrc,
+                                to: dstBin,
+                                registerProcess: { self.registerProcess($0, forKey: key) },
+                                unregisterProcess: { self.unregisterProcess(forKey: key) },
+                                isCancelled: { self.isCancelled(key) },
+                                onProgress: makeProgress("Loading \(cli.name) binary…"),
+                                log: { self.log($0) }
+                            )
+                            if copied && srcSize >= 32 * 1024 * 1024 {
+                                shouldWarmFileSidecar = (realSrc, srcSize, srcMTime)
+                            }
+                            return copied
                         }
                     }
                     guard ok else {
@@ -4746,36 +5066,20 @@ final class StageEngine: ObservableObject {
                 if stat(srcDir, &st) == 0 { srcMTime = TimeInterval(st.st_mtimespec.tv_sec) }
                 let existingExec = resolveStagedExecPath(nvmeRuntimeRoot: nvmeRuntimeRoot)
                 if existingExec == nil || persisted?.sourceMTime != srcMTime {
-                    let ok: Bool
-                    if self.isFastSidecarFresh(for: srcDir) {
-                        ok = ArchiveTransfer.extractArchiveStreaming(
-                            aarPath: self.fastSidecarPaths(for: srcDir).aar,
+                    let expBytes = DriveManager.cachedSize(for: srcDir) ?? cli.estimatedBytes
+                    let res = self.withDriveIO(path: srcDir, priority: .high, key: key) {
+                        self.stageDirectoryFromCold(
+                            coldDir: srcDir,
                             to: nvmeRuntimeRoot,
-                            registerProcess: { self.registerProcess($0, forKey: key) },
-                            unregisterProcess: { self.unregisterProcess(forKey: key) },
-                            isCancelled: { self.isCancelled(key) },
-                            onProgress: makeProgress("Loading \(cli.name) bundle…"),
-                            log: { self.log($0) }
+                            expectedBytes: expBytes,
+                            key: key,
+                            onProgress: makeProgress("Loading \(cli.name) bundle…")
                         )
-                    } else {
-                        let expBytes = DriveManager.cachedSize(for: srcDir) ?? cli.estimatedBytes
-                        ok = ArchiveTransfer.copyDirectory(
-                            from: srcDir,
-                            to: nvmeRuntimeRoot,
-                            deleteExtra: true,
-                            excludeCaches: false,
-                            expectedTotalBytes: expBytes,
-                            registerProcess: { self.registerProcess($0, forKey: key) },
-                            unregisterProcess: { self.unregisterProcess(forKey: key) },
-                            isCancelled: { self.isCancelled(key) },
-                            onProgress: makeProgress("Loading \(cli.name) bundle…"),
-                            log: { self.log($0) }
-                        )
-                        if ok {
-                            shouldWarmRuntimeSidecar = srcDir
-                        }
                     }
-                    guard ok else {
+                    if res.needsSidecarWarm {
+                        shouldWarmRuntimeSidecar = srcDir
+                    }
+                    guard res.ok else {
                         ArchiveTransfer.forceRemove(nvmeRuntimeRoot)
                         self.setCLIStatus(cli.id, .offloaded)
                         return
@@ -4790,33 +5094,20 @@ final class StageEngine: ObservableObject {
                 }
                 let curDest = try? fm.destinationOfSymbolicLink(atPath: symPath)
                 if curDest != nvmeRuntimeRoot || !fm.fileExists(atPath: nvmeRuntimeRoot) {
-                    let ok: Bool
-                    if self.isFastSidecarFresh(for: srcDir) {
-                        ok = ArchiveTransfer.extractArchiveStreaming(
-                            aarPath: self.fastSidecarPaths(for: srcDir).aar,
+                    let expBytes = DriveManager.cachedSize(for: srcDir) ?? cli.estimatedBytes
+                    let res = self.withDriveIO(path: srcDir, priority: .high, key: key) {
+                        self.stageDirectoryFromCold(
+                            coldDir: srcDir,
                             to: nvmeRuntimeRoot,
-                            registerProcess: { self.registerProcess($0, forKey: key) },
-                            unregisterProcess: { self.unregisterProcess(forKey: key) },
-                            isCancelled: { self.isCancelled(key) },
-                            onProgress: makeProgress("Loading \(cli.name)…"),
-                            log: { self.log($0) }
-                        )
-                    } else {
-                        let expBytes = DriveManager.cachedSize(for: srcDir) ?? cli.estimatedBytes
-                        ok = ArchiveTransfer.copyDirectory(
-                            from: srcDir,
-                            to: nvmeRuntimeRoot,
-                            deleteExtra: true,
-                            excludeCaches: false,
-                            expectedTotalBytes: expBytes,
-                            registerProcess: { self.registerProcess($0, forKey: key) },
-                            unregisterProcess: { self.unregisterProcess(forKey: key) },
-                            isCancelled: { self.isCancelled(key) },
-                            onProgress: makeProgress("Loading \(cli.name)…"),
-                            log: { self.log($0) }
+                            expectedBytes: expBytes,
+                            key: key,
+                            onProgress: makeProgress("Loading \(cli.name)…")
                         )
                     }
-                    guard ok else {
+                    if res.needsSidecarWarm {
+                        shouldWarmRuntimeSidecar = srcDir
+                    }
+                    guard res.ok else {
                         ArchiveTransfer.forceRemove(nvmeRuntimeRoot)
                         self.setCLIStatus(cli.id, .offloaded)
                         return
@@ -4833,7 +5124,7 @@ final class StageEngine: ObservableObject {
                 break
             }
 
-            // 2. Stage linked data dirs (reuses ManagedApp .aar if shared like dot-cursor, or fast sidecar .aar for live CLI dotdirs!)
+            // 2. Stage linked data dirs (reuses ManagedApp .aar if shared like dot-cursor, or fast sidecar .aar + delta overlay!)
             var stagedSlugs: [String] = []
             if cli.stageDataDirs && !cli.dataDirs.isEmpty {
                 for dd in cli.dataDirs {
@@ -4854,61 +5145,49 @@ final class StageEngine: ObservableObject {
 
                     let managedAAR = self.archivePath(for: dd.coldPath)
                     let sub = "Loading \(dd.label)…"
-                    let ok: Bool
-                    if fm.fileExists(atPath: managedAAR) {
-                        ok = ArchiveTransfer.extractArchiveStreaming(
-                            aarPath: managedAAR,
-                            to: localDataPath,
-                            registerProcess: { self.registerProcess($0, forKey: key) },
-                            unregisterProcess: { self.unregisterProcess(forKey: key) },
-                            isCancelled: { self.isCancelled(key) },
-                            onProgress: makeProgress(sub),
-                            log: { self.log($0) }
-                        )
-                        // Merge any stray files written directly into placeholder coldPath while offloaded
-                        if ok, let stray = try? fm.contentsOfDirectory(atPath: dd.coldPath), !stray.isEmpty {
-                            _ = ArchiveTransfer.copyDirectory(
-                                from: dd.coldPath,
+                    let ok: Bool = self.withDriveIO(path: dd.coldPath, priority: .high, key: key) {
+                        if fm.fileExists(atPath: managedAAR) {
+                            let extracted = ArchiveTransfer.extractArchiveStreaming(
+                                aarPath: managedAAR,
                                 to: localDataPath,
-                                deleteExtra: false,
-                                excludeCaches: false,
-                                expectedTotalBytes: 0,
                                 registerProcess: { self.registerProcess($0, forKey: key) },
                                 unregisterProcess: { self.unregisterProcess(forKey: key) },
                                 isCancelled: { self.isCancelled(key) },
-                                onProgress: nil,
+                                onProgress: makeProgress(sub),
                                 log: { self.log($0) }
                             )
+                            // Merge any stray files written directly into placeholder coldPath while offloaded
+                            if extracted, let stray = try? fm.contentsOfDirectory(atPath: dd.coldPath), !stray.isEmpty {
+                                _ = ArchiveTransfer.copyDirectory(
+                                    from: dd.coldPath,
+                                    to: localDataPath,
+                                    deleteExtra: false,
+                                    excludeCaches: false,
+                                    expectedTotalBytes: 0,
+                                    registerProcess: { self.registerProcess($0, forKey: key) },
+                                    unregisterProcess: { self.unregisterProcess(forKey: key) },
+                                    isCancelled: { self.isCancelled(key) },
+                                    onProgress: nil,
+                                    log: { self.log($0) }
+                                )
+                            }
+                            return extracted
+                        } else if fm.fileExists(atPath: dd.coldPath) {
+                            let expBytes = DriveManager.cachedSize(for: dd.coldPath) ?? 0
+                            let res = self.stageDirectoryFromCold(
+                                coldDir: dd.coldPath,
+                                to: localDataPath,
+                                expectedBytes: expBytes,
+                                key: key,
+                                onProgress: makeProgress(sub)
+                            )
+                            if res.needsSidecarWarm {
+                                shouldWarmDataSidecars.append((dd.coldPath, localDataPath))
+                            }
+                            return res.ok
+                        } else {
+                            return false
                         }
-                    } else if self.isFastSidecarFresh(for: dd.coldPath) {
-                        ok = ArchiveTransfer.extractArchiveStreaming(
-                            aarPath: self.fastSidecarPaths(for: dd.coldPath).aar,
-                            to: localDataPath,
-                            registerProcess: { self.registerProcess($0, forKey: key) },
-                            unregisterProcess: { self.unregisterProcess(forKey: key) },
-                            isCancelled: { self.isCancelled(key) },
-                            onProgress: makeProgress(sub),
-                            log: { self.log($0) }
-                        )
-                    } else if fm.fileExists(atPath: dd.coldPath) {
-                        let expBytes = DriveManager.cachedSize(for: dd.coldPath) ?? 0
-                        ok = ArchiveTransfer.copyDirectory(
-                            from: dd.coldPath,
-                            to: localDataPath,
-                            deleteExtra: true,
-                            excludeCaches: false,
-                            expectedTotalBytes: expBytes,
-                            registerProcess: { self.registerProcess($0, forKey: key) },
-                            unregisterProcess: { self.unregisterProcess(forKey: key) },
-                            isCancelled: { self.isCancelled(key) },
-                            onProgress: makeProgress(sub),
-                            log: { self.log($0) }
-                        )
-                        if ok {
-                            shouldWarmDataSidecars.append((dd.coldPath, localDataPath))
-                        }
-                    } else {
-                        ok = false
                     }
 
                     guard ok else {
@@ -4954,22 +5233,26 @@ final class StageEngine: ObservableObject {
             completedOK = true
             completionPayload = ["ok": true, "execPath": execPath]
 
-            // Asynchronously build fast sequential sidecar archives from NVMe so future cold launches take ~3s!
+            // Asynchronously build fast sequential sidecar archives from NVMe under .low priority (never blocks foreground launches!)
             if let warmFile = shouldWarmFileSidecar {
                 self.stubUpgradeQueue.async { [weak self] in
-                    guard let self else { return }
+                    guard let self, FileManager.default.fileExists(atPath: nvmeRuntimeRoot) else { return }
+                    let warmKey = "warm:file:\(cli.id)"
                     let sidecar = self.fastSidecarPaths(for: warmFile.src)
-                    if ArchiveTransfer.packArchive(
-                        srcDir: nvmeRuntimeRoot,
-                        to: sidecar.aar,
-                        compression: self.compressionMode,
-                        excludeCaches: false,
-                        registerProcess: { _ in },
-                        unregisterProcess: {},
-                        isCancelled: { false },
-                        onProgress: nil,
-                        log: { self.log($0) }
-                    ) {
+                    let packed = self.withDriveIO(path: warmFile.src, priority: .low, key: warmKey) {
+                        ArchiveTransfer.packArchive(
+                            srcDir: nvmeRuntimeRoot,
+                            to: sidecar.aar,
+                            compression: self.compressionMode,
+                            excludeCaches: false,
+                            registerProcess: { self.registerProcess($0, forKey: warmKey) },
+                            unregisterProcess: { self.unregisterProcess(forKey: warmKey) },
+                            isCancelled: { false },
+                            onProgress: nil,
+                            log: { self.log($0) }
+                        )
+                    }
+                    if packed {
                         self.saveFastFileSidecarMeta(for: warmFile.src, size: warmFile.size, mtime: warmFile.mtime)
                         self.log("Cached fast sequential archive for \(cli.name) binary")
                     }
@@ -4977,19 +5260,23 @@ final class StageEngine: ObservableObject {
             }
             if let warmSrc = shouldWarmRuntimeSidecar {
                 self.stubUpgradeQueue.async { [weak self] in
-                    guard let self else { return }
+                    guard let self, FileManager.default.fileExists(atPath: nvmeRuntimeRoot) else { return }
+                    let warmKey = "warm:runtime:\(cli.id)"
                     let sidecar = self.fastSidecarPaths(for: warmSrc)
-                    if ArchiveTransfer.packArchive(
-                        srcDir: nvmeRuntimeRoot,
-                        to: sidecar.aar,
-                        compression: self.compressionMode,
-                        excludeCaches: false,
-                        registerProcess: { _ in },
-                        unregisterProcess: {},
-                        isCancelled: { false },
-                        onProgress: nil,
-                        log: { self.log($0) }
-                    ) {
+                    let packed = self.withDriveIO(path: warmSrc, priority: .low, key: warmKey) {
+                        ArchiveTransfer.packArchive(
+                            srcDir: nvmeRuntimeRoot,
+                            to: sidecar.aar,
+                            compression: self.compressionMode,
+                            excludeCaches: false,
+                            registerProcess: { self.registerProcess($0, forKey: warmKey) },
+                            unregisterProcess: { self.unregisterProcess(forKey: warmKey) },
+                            isCancelled: { false },
+                            onProgress: nil,
+                            log: { self.log($0) }
+                        )
+                    }
+                    if packed {
                         self.saveFastSidecarMeta(for: warmSrc)
                         self.log("Cached fast sequential archive for \(cli.name) runtime bundle")
                     }
@@ -4998,19 +5285,22 @@ final class StageEngine: ObservableObject {
             for item in shouldWarmDataSidecars {
                 self.stubUpgradeQueue.async { [weak self] in
                     guard let self, FileManager.default.fileExists(atPath: item.localPath) else { return }
+                    let warmKey = "warm:data:\(cli.id):\((item.coldPath as NSString).lastPathComponent)"
                     let sidecar = self.fastSidecarPaths(for: item.coldPath)
-                    if !self.isFastSidecarFresh(for: item.coldPath),
-                       ArchiveTransfer.packArchive(
-                        srcDir: item.localPath,
-                        to: sidecar.aar,
-                        compression: self.compressionMode,
-                        excludeCaches: false,
-                        registerProcess: { _ in },
-                        unregisterProcess: {},
-                        isCancelled: { false },
-                        onProgress: nil,
-                        log: { self.log($0) }
-                       ) {
+                    let packed = self.withDriveIO(path: item.coldPath, priority: .low, key: warmKey) {
+                        ArchiveTransfer.packArchive(
+                            srcDir: item.localPath,
+                            to: sidecar.aar,
+                            compression: self.compressionMode,
+                            excludeCaches: false,
+                            registerProcess: { self.registerProcess($0, forKey: warmKey) },
+                            unregisterProcess: { self.unregisterProcess(forKey: warmKey) },
+                            isCancelled: { false },
+                            onProgress: nil,
+                            log: { self.log($0) }
+                        )
+                    }
+                    if packed {
                         self.saveFastSidecarMeta(for: item.coldPath)
                         self.log("Cached fast sequential archive for \(cli.name) data")
                     }
@@ -5082,17 +5372,19 @@ final class StageEngine: ObservableObject {
 
             if needCopy {
                 onProgress?("Loading \((realPath as NSString).lastPathComponent) to Mac SSD…")
-                let ok = ArchiveTransfer.copySingleFile(
-                    from: realPath,
-                    to: nvmePath,
-                    registerProcess: { self.registerProcess($0, forKey: key) },
-                    unregisterProcess: { self.unregisterProcess(forKey: key) },
-                    isCancelled: { self.isCancelled(key) },
-                    onProgress: { upd in
-                        onProgress?("Loading \((realPath as NSString).lastPathComponent)… \(upd.detailText)")
-                    },
-                    log: { self.log($0) }
-                )
+                let ok = self.withDriveIO(path: realPath, priority: .high, key: key) {
+                    ArchiveTransfer.copySingleFile(
+                        from: realPath,
+                        to: nvmePath,
+                        registerProcess: { self.registerProcess($0, forKey: key) },
+                        unregisterProcess: { self.unregisterProcess(forKey: key) },
+                        isCancelled: { self.isCancelled(key) },
+                        onProgress: { upd in
+                            onProgress?("Loading \((realPath as NSString).lastPathComponent)… \(upd.detailText)")
+                        },
+                        log: { self.log($0) }
+                    )
+                }
                 guard ok else {
                     completion(false, ["ok": false, "error": "Failed copying \(realPath) to Mac SSD"])
                     return
@@ -5198,34 +5490,39 @@ final class StageEngine: ObservableObject {
                let srcDir = cli.runtimeSourceDir,
                let symPath = cli.runtimeSymlinkPath,
                fm.fileExists(atPath: nvmeRuntimeRoot) {
-                let synced = ArchiveTransfer.copyDirectory(
-                    from: nvmeRuntimeRoot,
-                    to: srcDir,
-                    deleteExtra: true,
-                    excludeCaches: false,
-                    expectedTotalBytes: 0,
-                    registerProcess: { self.registerProcess($0, forKey: key) },
-                    unregisterProcess: { self.unregisterProcess(forKey: key) },
-                    isCancelled: { self.isCancelled(key) },
-                    onProgress: nil,
-                    log: { self.log($0) }
-                )
+                let synced = self.withDriveIO(path: srcDir, priority: .low, key: key) {
+                    ArchiveTransfer.copyDirectory(
+                        from: nvmeRuntimeRoot,
+                        to: srcDir,
+                        deleteExtra: true,
+                        excludeCaches: false,
+                        expectedTotalBytes: 0,
+                        registerProcess: { self.registerProcess($0, forKey: key) },
+                        unregisterProcess: { self.unregisterProcess(forKey: key) },
+                        isCancelled: { self.isCancelled(key) },
+                        onProgress: nil,
+                        log: { self.log($0) }
+                    )
+                }
                 guard synced, !self.isCancelled(key), !self.isCLIRunning(cli) else {
                     self.setCLIStatus(cli.id, .activeOnNVMe)
                     return
                 }
                 let sidecar = self.fastSidecarPaths(for: srcDir)
-                if ArchiveTransfer.packArchive(
-                    srcDir: nvmeRuntimeRoot,
-                    to: sidecar.aar,
-                    compression: self.compressionMode,
-                    excludeCaches: false,
-                    registerProcess: { self.registerProcess($0, forKey: key) },
-                    unregisterProcess: { self.unregisterProcess(forKey: key) },
-                    isCancelled: { self.isCancelled(key) },
-                    onProgress: nil,
-                    log: { self.log($0) }
-                ) {
+                let packed = self.withDriveIO(path: srcDir, priority: .low, key: key) {
+                    ArchiveTransfer.packArchive(
+                        srcDir: nvmeRuntimeRoot,
+                        to: sidecar.aar,
+                        compression: self.compressionMode,
+                        excludeCaches: false,
+                        registerProcess: { self.registerProcess($0, forKey: key) },
+                        unregisterProcess: { self.unregisterProcess(forKey: key) },
+                        isCancelled: { self.isCancelled(key) },
+                        onProgress: nil,
+                        log: { self.log($0) }
+                    )
+                }
+                if packed {
                     self.saveFastSidecarMeta(for: srcDir)
                 }
                 if self.isCancelled(key) || self.isCLIRunning(cli) {
@@ -5258,17 +5555,19 @@ final class StageEngine: ObservableObject {
                 let managedAAR = self.archivePath(for: dd.coldPath)
                 if fm.fileExists(atPath: managedAAR) {
                     // Shared ManagedApp .aar format (e.g. dot-cursor.aar)
-                    let ok = ArchiveTransfer.packArchive(
-                        srcDir: localDataPath,
-                        to: managedAAR,
-                        compression: self.compressionMode,
-                        excludeCaches: self.excludeDisposableCaches,
-                        registerProcess: { self.registerProcess($0, forKey: key) },
-                        unregisterProcess: { self.unregisterProcess(forKey: key) },
-                        isCancelled: { self.isCancelled(key) },
-                        onProgress: nil,
-                        log: { self.log($0) }
-                    )
+                    let ok = self.withDriveIO(path: dd.coldPath, priority: .low, key: key) {
+                        ArchiveTransfer.packArchive(
+                            srcDir: localDataPath,
+                            to: managedAAR,
+                            compression: self.compressionMode,
+                            excludeCaches: self.excludeDisposableCaches,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: nil,
+                            log: { self.log($0) }
+                        )
+                    }
                     guard ok, !self.isCancelled(key), !self.isCLIRunning(cli) else {
                         self.setCLIStatus(cli.id, .activeOnNVMe)
                         return
@@ -5279,34 +5578,39 @@ final class StageEngine: ObservableObject {
                     }
                 } else {
                     // Live external CLI data folder: rsync back so coldPath stays 100% readable when idle + build fast sidecar .aar!
-                    let synced = ArchiveTransfer.copyDirectory(
-                        from: localDataPath,
-                        to: dd.coldPath,
-                        deleteExtra: true,
-                        excludeCaches: false,
-                        expectedTotalBytes: 0,
-                        registerProcess: { self.registerProcess($0, forKey: key) },
-                        unregisterProcess: { self.unregisterProcess(forKey: key) },
-                        isCancelled: { self.isCancelled(key) },
-                        onProgress: nil,
-                        log: { self.log($0) }
-                    )
+                    let synced = self.withDriveIO(path: dd.coldPath, priority: .low, key: key) {
+                        ArchiveTransfer.copyDirectory(
+                            from: localDataPath,
+                            to: dd.coldPath,
+                            deleteExtra: true,
+                            excludeCaches: false,
+                            expectedTotalBytes: 0,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: nil,
+                            log: { self.log($0) }
+                        )
+                    }
                     guard synced, !self.isCancelled(key), !self.isCLIRunning(cli) else {
                         self.setCLIStatus(cli.id, .activeOnNVMe)
                         return
                     }
                     let sidecar = self.fastSidecarPaths(for: dd.coldPath)
-                    if ArchiveTransfer.packArchive(
-                        srcDir: localDataPath,
-                        to: sidecar.aar,
-                        compression: self.compressionMode,
-                        excludeCaches: false,
-                        registerProcess: { self.registerProcess($0, forKey: key) },
-                        unregisterProcess: { self.unregisterProcess(forKey: key) },
-                        isCancelled: { self.isCancelled(key) },
-                        onProgress: nil,
-                        log: { self.log($0) }
-                    ) {
+                    let packed = self.withDriveIO(path: dd.coldPath, priority: .low, key: key) {
+                        ArchiveTransfer.packArchive(
+                            srcDir: localDataPath,
+                            to: sidecar.aar,
+                            compression: self.compressionMode,
+                            excludeCaches: false,
+                            registerProcess: { self.registerProcess($0, forKey: key) },
+                            unregisterProcess: { self.unregisterProcess(forKey: key) },
+                            isCancelled: { self.isCancelled(key) },
+                            onProgress: nil,
+                            log: { self.log($0) }
+                        )
+                    }
+                    if packed {
                         self.saveFastSidecarMeta(for: dd.coldPath)
                     }
                     if self.isCancelled(key) || self.isCLIRunning(cli) {
@@ -5555,7 +5859,7 @@ final class StageEngine: ObservableObject {
             }
             sendJSONLine([
                 "ok": true,
-                "version": "2.1.0",
+                "version": "2.1.1",
                 "activeApps": activeAppNames,
                 "activeCLIs": activeCLIs,
                 "stagedFiles": activeFiles,
